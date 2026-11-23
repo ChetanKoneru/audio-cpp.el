@@ -2,10 +2,9 @@
 
 `audio-cpp.el` brings speech-to-text and text-to-speech into Emacs through
 the [audio.cpp](https://github.com/0xShug0/audio.cpp) HTTP server. It is a
-port of [natrys/whisper.el](https://github.com/natrys/whisper.el): the
-recording, buffer-insertion and hook behaviour is preserved, while the
-inference backend is audio.cpp's REST API instead of a local `whisper.cpp`
-binary.
+port of [natrys/whisper.el](https://github.com/natrys/whisper.el) with
+dictation, tap/hold, and voice-command ergonomics adapted from
+[thndrbrrr/earwig](https://github.com/thndrbrrr/earwig).
 
 The package talks to the documented audio.cpp routes:
 
@@ -19,6 +18,19 @@ The package talks to the documented audio.cpp routes:
 | Model discovery | `GET /v1/models` |
 | Readiness | `GET /health` |
 
+Beyond transcription, the package includes Earwig-inspired dictation features:
+
+- **Streaming at point:** provisional words appear while you speak and settle
+  at pauses when the model is a streaming model.
+- **Tap or hold:** `audio-cpp-mode` adds tap-to-talk and push-to-talk keys,
+  including holding the space bar.
+- **Voice commands:** select, delete, cut, copy, capitalize, format, replace,
+  move, navigate Emacs, and add Org/Markdown headings and list items by a verb
+  and a target.
+- **Commands while dictating:** pause, say "okay" and a command, then carry on.
+- **Learned corrections:** fix a misheard word once and reuse the correction.
+- **Custom commands:** a regexp, a function, and a help string each.
+
 ## Requirements
 
 - Emacs 27.1 or newer
@@ -30,8 +42,8 @@ The package talks to the documented audio.cpp routes:
 
 ## Installation
 
-Put `audio-cpp.el` and `audio-cpp-languages.el` on your `load-path` and load
-the package:
+Put `audio-cpp.el`, `audio-cpp-commands.el`, `audio-cpp-hold.el` and
+`audio-cpp-languages.el` on your `load-path` and load the package:
 
 ```elisp
 (add-to-list 'load-path "/path/to/audio-cpp.el")
@@ -47,11 +59,15 @@ With `use-package`:
   (audio-cpp-baseurl "http://127.0.0.1:8080")
   (audio-cpp-model "parakeet-tdt-0.6b-v3")
   (audio-cpp-language "en")
+  :config
+  (audio-cpp-mode 1)
   :bind
   (("C-c a r" . audio-cpp-run)
    ("C-c a f" . audio-cpp-file)
    ("C-c a d" . audio-cpp-run-details)
    ("C-c a l" . audio-cpp-run-live)
+   ("C-c a c" . audio-cpp-run-command)
+   ("C-c a e" . audio-cpp-correct)
    ("C-c a s" . audio-cpp-speak)))
 ```
 
@@ -84,21 +100,21 @@ The config registers the ASR models under `models`:
     {
       "id": "qwen3-asr-1.7b",
       "family": "qwen3_asr",
-      "path": "/home/mypc/git-repos/audio.cpp/build/linux-hip-release/bin/models/Qwen3-ASR-1.7B-GGUF",
+      "path": "/path/to/audio.cpp/build/linux-hip-release/bin/models/Qwen3-ASR-1.7B-GGUF",
       "task": "asr",
       "mode": "offline"
     },
     {
       "id": "parakeet-tdt-0.6b-v3",
       "family": "parakeet_tdt",
-      "path": "/home/mypc/git-repos/audio.cpp/build/linux-hip-release/bin/models/Parakeet-TDT-0.6B-v3-GGUF",
+      "path": "/path/to/audio.cpp/build/linux-hip-release/bin/models/Parakeet-TDT-0.6B-v3-GGUF",
       "task": "asr",
       "mode": "offline"
     },
     {
       "id": "nemotron-3.5-asr-0.6b",
       "family": "nemotron_asr",
-      "path": "/home/mypc/git-repos/audio.cpp/build/linux-hip-release/bin/models/Nemotron-3.5-ASR-Streaming-0.6B-GGUF",
+      "path": "/path/to/audio.cpp/build/linux-hip-release/bin/models/Nemotron-3.5-ASR-Streaming-0.6B-GGUF",
       "task": "asr",
       "mode": "streaming"
     }
@@ -134,7 +150,8 @@ per-family configs.
       audio-cpp-language "en")
 ```
 
-- `M-x audio-cpp-run` records from the microphone, then transcribes.
+- `M-x audio-cpp-run` records from the microphone, then transcribes.  With a
+  model configured for streaming, words appear while you speak.
 - `C-u M-x audio-cpp-run` (or `M-x audio-cpp-file`) transcribes a media file.
 - Calling `audio-cpp-run` again while recording stops recording and uploads;
   calling it while transcribing offers to cancel.
@@ -155,6 +172,119 @@ text in a separate buffer instead:
 ```elisp
 (setq audio-cpp-insert-text-at-point nil)
 ```
+
+## Tap, hold, streaming and voice commands
+
+`M-x audio-cpp-mode` adds the voice keys:
+
+| Key | Tap | Hold |
+|---|---|---|
+| `F7` | start/stop dictation | dictate while held (with `audio-cpp-push-to-talk`) |
+| `F8` | start/stop a voice command | command while held |
+| `F9` | correct the word before point, or the selection | |
+| `SPC` | types a space | dictates while held (with `audio-cpp-push-to-talk`) |
+
+```elisp
+(setq audio-cpp-push-to-talk t)
+(audio-cpp-mode 1)
+```
+
+The keys are customizable in `audio-cpp-toggle-keys`,
+`audio-cpp-push-to-talk-keys` and `audio-cpp-correct-keys`.  A key that types,
+such as space, is taken back when repeats show it was held; tapped, it still
+types.  Taps are distinguished from holds by key repeat, so use a key repeat
+shorter than `audio-cpp-hold-release-delay`.
+
+### Streaming: words while you talk
+
+When the selected model is configured with `"mode": "streaming"` and
+`audio-cpp-dictation-streaming` is on (the default), dictation uses the live
+endpoint.  Provisional text appears at point with a 🎤 mark and is committed
+after `audio-cpp-live-settle-delay` seconds without new words, or when you stop.
+`audio-cpp-live-inline` nil restores the separate `*audio-cpp-live*` buffer.
+
+The current config's streaming model is:
+
+```elisp
+(setq audio-cpp-model "nemotron-3.5-asr-0.6b"
+      audio-cpp-language "en-US")
+```
+
+Offline models still record first and transcribe when you stop.
+
+### Voice commands
+
+Tap `F8`, say a command, and tap it again.  Commands combine a verb and a
+target:
+
+| Kind | Say |
+|---|---|
+| Edit | select, delete, cut, copy, capitalize, uppercase, lowercase, title case + TARGET |
+| Targets | that · this sentence · last two words · next line · everything · WORDS · A through B · WORDS in TARGET |
+| Format | format bold, italic, underline, code, verbatim, strike through, plain + TARGET |
+| Replace | replace A with B · replace A with B in TARGET · replace A with B everywhere |
+| Move | go before WORDS · go after WORDS · go to end of line · go to top · go to line N · go to heading NAME · go back |
+| Structure | new heading · new subheading · new item · new sub item · new checkbox [TEXT] |
+| Emacs | save · undo · redo · search · switch to buffer NAME · other window · scroll down · close buffer · comment that · run command NAME |
+| Org | mark done · toggle todo · schedule for tomorrow · open agenda |
+
+Commands can be chained with "and then": "select last sentence and then format
+bold".  End with "cancel" or "never mind" to run nothing.  "what can I say"
+lists the commands, including your own.  For safety, "run command NAME"
+prompts for confirmation unless the command is in `audio-cpp-safe-commands` or
+`audio-cpp-confirm-run-command` is set to nil.
+
+### Commands while dictating
+
+While dictating, pause, say "okay" and a command, pause again, and carry on:
+
+> …and that's the plan. *(pause)* Okay, select last sentence and then format
+> bold. *(pause)* Next, the budget…
+
+The wake words are `audio-cpp-wake-words`; the chain words and cancel words are
+`audio-cpp-chain-words` and `audio-cpp-cancel-words`.  Set
+`audio-cpp-wake-word-commands` to nil to make dictation keys only dictate.
+Dictation is processed in pauses when streaming, or when the recording ends
+otherwise.
+
+### Corrections
+
+Put point after a misheard word, or select it, and press `F9` (or
+`M-x audio-cpp-correct`).  The fix is applied and remembered in
+`audio-cpp-corrections-learned`; later transcriptions use it.  Add your own
+pairs with:
+
+```elisp
+(setq audio-cpp-corrections
+      '(("Maggot" . "Magit")
+        ("in it yell" . "init.el")))
+```
+
+`audio-cpp-corrections-commands` applies only to commands.
+`M-x audio-cpp-save-corrections` saves the learned list, or set
+`audio-cpp-corrections-autosave` to save after every correction.
+
+### Commands of your own
+
+`audio-cpp-extra-commands` holds `(PATTERN FUNCTION HELP)` triples, tried before
+the built-ins.  The regexp must match the whole command, ignoring case and
+punctuation; groups become arguments, or the function is called interactively
+when the pattern has no groups.
+
+```elisp
+(with-eval-after-load 'audio-cpp-commands
+  (setq audio-cpp-extra-commands
+        '(("toggle \\(?:the \\)?margins?" olivetti-mode
+           "toggle margins")
+          ("find note\\(?: \\(.+\\)\\)?" my/find-note
+           "find note [NAME]"))))
+
+(defun my/find-note (name)
+  (audio-cpp-with-input (audio-cpp-downcase-first-word name) #'find-file))
+```
+
+Helpers include `audio-cpp-parse-number`, `audio-cpp-part-range`,
+`audio-cpp-with-input` and `audio-cpp-downcase-first-word`.
 
 ### Microphone setup
 
@@ -190,9 +320,8 @@ Instead of starting the server in a terminal, let Emacs own it:
       "~/git-repos/audio.cpp/server.json")
 ```
 
-When those files exist, both variables already default to the paths above, so
-only `audio-cpp-server-mode` needs to be set. Add extra server flags with
-`audio-cpp-server-args`, for example `'("--log" "--log-file" "server.log")`.
+Add extra server flags with `audio-cpp-server-args`, for example
+`'("--log" "--log-file" "server.log")`.
 
 The first transcription starts the server, waits for `/health`, and keeps it
 running. `--config`, `--host` and `--port` are added automatically from
@@ -278,16 +407,18 @@ Set `audio-cpp-stream` to non-nil when the model is configured with
 
 The package sends `stream=true` and parses the
 `transcript.text.delta` / `transcript.text.done` events. The complete text is
-inserted once at the end; provisional Phonon-2 `transcript.text.partial`
-events are used only for the final fallback. The details endpoint does not
-support `stream=true`, so the two options cannot be combined.
+inserted once at the end.  This is for an uploaded file; live words while you
+speak use `/live` as described below.  The details endpoint does not support
+`stream=true`, so the two options cannot be combined.
 
 ## Live transcription
 
 `M-x audio-cpp-run-live` streams raw 16 kHz mono PCM from FFmpeg to
-`/v1/audio/transcriptions/live` while you speak. Partial text appears in
-`*audio-cpp-live*`; call `audio-cpp-run-live` again (or `audio-cpp-run`) to
-stop. The final transcript is inserted at point. The model must be configured
+`/v1/audio/transcriptions/live` while you speak.  With
+`audio-cpp-live-inline` (the default), provisional words appear at point and
+settle after `audio-cpp-live-settle-delay`; with it nil, they appear in
+`*audio-cpp-live*`.  Call `audio-cpp-run-live` again (or `audio-cpp-run`) to
+stop.  The final transcript is inserted at point.  The model must be configured
 with `"mode": "streaming"` on the server.
 
 ```elisp
@@ -304,6 +435,9 @@ proxy that does not buffer request bodies. Live capture is implemented with
 FFmpeg and `curl` and is intended for lightweight dictation, not for
 continuous captioning; use the server's own clients for long-running or
 production capture.
+
+For synthetic or file-backed live tests, `audio-cpp-ffmpeg-input-args` can
+hold extra input options such as `("-re")` to read at real time.
 
 ## Text to speech
 
@@ -367,7 +501,7 @@ in `audio-cpp--last-error`.
 | `whisper-quantize` | not applicable; quantization is chosen by the server config |
 | `whisper-install-directory`, model download | not applicable; audio.cpp owns models |
 | whisper.cpp progress on stderr | mode-line recording/transcribing indicator only |
-| text-only output | optional details, streaming, live capture and TTS |
+| text-only output | details, streaming/provisional text, voice commands, corrections and TTS |
 | `whisper.el` + `whisper-languages.el` | `audio-cpp.el` + `audio-cpp-languages.el` |
 
 The recording, insertion, vterm/ghostel/exwm handling and hook semantics are
@@ -417,4 +551,5 @@ uses.
 
 ## License
 
-GPL-3.0-or-later. Portions copyright Imran Khan, from whisper.el.
+GPL-3.0-or-later. Portions copyright Imran Khan (from whisper.el) and
+thndrbrrr (from Earwig).

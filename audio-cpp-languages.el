@@ -3,6 +3,11 @@
 ;; Copyright (C) 2022 Imran Khan.
 ;; Copyright (C) 2026 audio-cpp.el contributors.
 
+;; Author: Imran Khan <imran@khan.ovh>
+;; Maintainer: Chetan Koneru <hadoopchetan@gmail.com>
+;; Assisted-by: Gemini:gemini-4-argon
+;; URL: https://github.com/ChetanKoneru/audio-cpp.el
+
 ;; This file is NOT part of GNU Emacs.
 
 ;; This program is free software; you can redistribute it and/or modify

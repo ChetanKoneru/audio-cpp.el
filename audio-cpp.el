@@ -4,11 +4,12 @@
 ;; Copyright (C) 2026 audio-cpp.el contributors.
 
 ;; Author: Imran Khan <imran@khan.ovh>
-;; Maintainer: audio-cpp.el contributors
-;; Version: 0.1.0
+;; Maintainer: Chetan Koneru <hadoopchetan@gmail.com>
+;; Assisted-by: Gemini:gemini-4-argon
+;; Version: 0.2.0
 ;; Package-Requires: ((emacs "27.1"))
 ;; Keywords: multimedia, convenience
-;; URL: https://github.com/0xShug0/audio.cpp
+;; URL: https://github.com/ChetanKoneru/audio-cpp.el
 
 ;; This file is NOT part of GNU Emacs.
 
@@ -43,6 +44,12 @@
 ;;   streaming endpoint is supported for models configured for streaming.
 ;; - A local server can be started and stopped from Emacs, or a remote
 ;;   audio.cpp server / OpenAI-compatible endpoint can be used.
+;; - Live dictation can show provisional words at point and settle them at
+;;   pauses; a minor mode adds tap/hold voice keys.
+;; - Voice commands edit by verb and target, format text, move around, add
+;;   Org/Markdown headings and items, and can be extended with regexps.
+;;   Corrections are learned, and commands can be given while dictating by
+;;   saying a wake word.
 ;;
 ;; See the README for server setup, examples and model-specific notes.
 
@@ -54,6 +61,7 @@
 (require 'url-parse)
 (require 'url-util)
 (require 'audio-cpp-languages)
+(require 'audio-cpp-commands)
 
 ;;; User facing options
 
@@ -84,6 +92,7 @@ automatically.  A base URL that already ends in `/v1' or `/v1/audio' is
 also accepted.  For OpenAI use something like
 \"https://api.openai.com/v1\"."
   :type 'string
+  :risky t
   :group 'audio-cpp)
 
 (defcustom audio-cpp-api-key nil
@@ -205,17 +214,32 @@ set a DirectShow name such as \"audio=Microphone (USB Audio)\"."
 (defcustom audio-cpp-ffmpeg-program "ffmpeg"
   "Program used to record and convert audio."
   :type 'string
+  :risky t
+  :group 'audio-cpp)
+
+(defcustom audio-cpp-ffmpeg-input-args nil
+  "Extra FFmpeg input options, placed before `-i'.
+Useful for synthetic or file inputs, for example `(\"-re\")' to read at
+real time.  It is placed in both recording and live commands."
+  :type '(repeat string)
+  :risky t
   :group 'audio-cpp)
 
 (defcustom audio-cpp-curl-program "curl"
   "Program used to talk to the audio.cpp server."
   :type 'string
+  :risky t
   :group 'audio-cpp)
 
-(defcustom audio-cpp-temp-file
-  (expand-file-name "emacs-audio-cpp.wav" temporary-file-directory)
-  "Temporary WAV file used for recording and upload."
-  :type 'file
+(defcustom audio-cpp-temp-file nil
+  "WAV file used for recording and upload, or nil for a private temp file.
+
+When nil, each recording session creates its own mode-0600 file in
+the variable `temporary-file-directory' and deletes it during cleanup.
+When set to a file path, that path is used instead (refusing symlinks)."
+  :type '(choice (const :tag "Private temporary file per session" nil)
+                 file)
+  :risky t
   :group 'audio-cpp)
 
 (defcustom audio-cpp-insert-text-at-point t
@@ -296,30 +320,23 @@ The hook runs in the buffer that received the text."
 
 ;;; Local server options
 
-(defcustom audio-cpp-server-command
-  (let ((hip (expand-file-name
-              "~/git-repos/audio.cpp/build/linux-hip-release/bin/audiocpp_server")))
-    (if (file-executable-p hip) hip "audiocpp_server"))
+(defcustom audio-cpp-server-command "audiocpp_server"
   "Program (and optionally leading arguments) that starts the server.
 
 May be a string or a list.  Use an absolute path if the binary is not
-in the variable `exec-path'.  The default uses the HIP build in
-~/git-repos/audio.cpp when it exists, and otherwise looks for
-`audiocpp_server' on the variable `exec-path'."
+on the variable `exec-path'."
   :type '(choice string (repeat string))
+  :risky t
   :group 'audio-cpp)
 
-(defcustom audio-cpp-server-config
-  (let ((path (expand-file-name "~/git-repos/audio.cpp/server.json")))
-    (when (file-readable-p path) path))
+(defcustom audio-cpp-server-config nil
   "Path to the audio.cpp server JSON config file.
 
 Passed as `--config' when Emacs starts a local server.  Relative paths
-are expanded against `default-directory'.  The default is
-~/git-repos/audio.cpp/server.json when that file exists.  See the
-audio.cpp server README for the format; an ASR entry is enough for
-transcription."
+are expanded against `default-directory'.  See the audio.cpp server
+README for the format; an ASR entry is enough for transcription."
   :type '(choice (const :tag "No config" nil) file)
+  :risky t
   :group 'audio-cpp)
 
 (defcustom audio-cpp-server-args nil
@@ -329,6 +346,7 @@ For example, `(\"--backend\" \"cuda\" \"--log\")'.  `--config',
 `--host' and `--port' are added automatically from
 `audio-cpp-server-config' and `audio-cpp-baseurl'."
   :type '(repeat string)
+  :risky t
   :group 'audio-cpp)
 
 (defcustom audio-cpp-server-startup-timeout 30
@@ -359,7 +377,30 @@ For example, `(\"--backend\" \"cuda\" \"--log\")'.  `--config',
   :group 'audio-cpp)
 
 (defcustom audio-cpp-live-display-buffer t
-  "Whether to display the live transcription buffer while recording."
+  "Whether to display the live transcription buffer while recording.
+When `audio-cpp-live-inline' is non-nil, text is shown in the target
+buffer instead and this separate buffer is only kept updated."
+  :type 'boolean
+  :group 'audio-cpp)
+
+(defcustom audio-cpp-live-inline t
+  "Whether live transcription appears in the target buffer while speaking.
+Provisional words are shown as an overlay and committed at pauses,
+using `audio-cpp-live-settle-delay'.  Set it to nil for the older
+separate-buffer behaviour."
+  :type 'boolean
+  :group 'audio-cpp)
+
+(defcustom audio-cpp-live-settle-delay 1.5
+  "Seconds without a new live delta before provisional text is committed.
+This is the approximate pause that ends a stretch of dictation."
+  :type 'number
+  :group 'audio-cpp)
+
+(defcustom audio-cpp-dictation-streaming t
+  "Whether pushed-to-talk dictation uses the live endpoint for streaming models.
+When the selected model is configured with `\"mode\": \"streaming\"',
+words appear while speaking.  Offline models use ordinary recording."
   :type 'boolean
   :group 'audio-cpp)
 
@@ -412,11 +453,13 @@ when you know the server supports the value you need."
 (defcustom audio-cpp-tts-player "ffplay"
   "Program used to play generated audio."
   :type 'string
+  :risky t
   :group 'audio-cpp)
 
 (defcustom audio-cpp-tts-player-args '("-nodisp" "-autoexit" "-loglevel" "error")
   "Arguments passed to `audio-cpp-tts-player' before the audio file."
   :type '(repeat string)
+  :risky t
   :group 'audio-cpp)
 
 (defcustom audio-cpp-tts-keep-audio nil
@@ -455,6 +498,35 @@ when you know the server supports the value you need."
 (defvar audio-cpp--live-displayed nil)
 (defvar audio-cpp--recording-overlay nil
   "Overlay showing `audio-cpp-recording-indicator' while recording.")
+(defvar audio-cpp--live-provisional ""
+  "Live text not yet committed to the buffer.")
+(defvar audio-cpp--live-raw-committed ""
+  "Raw live text already committed, for matching the final transcript.")
+(defvar audio-cpp--live-overlay nil
+  "Overlay showing provisional live text in the target buffer.")
+(defvar audio-cpp--live-settle-timer nil)
+(defvar audio-cpp--live-inline-inserted nil)
+(defvar audio-cpp--live-commit-start nil
+  "Marker at the start of uncommitted/replaceable live dictation.")
+(defvar audio-cpp--session-temp-file nil
+  "Path to the active session's WAV file.")
+(defvar audio-cpp--session-temp-owned nil
+  "Non-nil when `audio-cpp--session-temp-file' was created for one session.")
+(defvar audio-cpp--auth-config-file nil
+  "Path to a temporary mode-0600 curl config file holding the auth header.")
+(defvar audio-cpp--command-request nil
+  "Non-nil when the current recording is a voice command.")
+(defvar audio-cpp--model-mode-cache nil)
+
+(defface audio-cpp-provisional
+  '((t :inherit shadow))
+  "Face for provisional live dictation."
+  :group 'audio-cpp)
+
+(defface audio-cpp-provisional-command
+  '((t :inherit warning))
+  "Face for provisional live text that starts a voice command."
+  :group 'audio-cpp)
 
 (defvar audio-cpp--mode-line-recording-indicator
   (propertize "🎙" 'face 'warning))
@@ -464,10 +536,14 @@ when you know the server supports the value you need."
 ;;; Small helpers
 
 (defun audio-cpp--base-url ()
-  "Return `audio-cpp-baseurl' without trailing slashes."
+  "Return `audio-cpp-baseurl' without trailing slashes.
+Signal an error if the URL is empty or uses a non-HTTP(S) scheme."
   (let ((url (string-trim (or audio-cpp-baseurl ""))))
     (when (string-empty-p url)
       (user-error "Set `audio-cpp-baseurl' to the audio.cpp server URL"))
+    (let ((scheme (url-type (url-generic-parse-url url))))
+      (unless (member scheme '("http" "https"))
+        (user-error "Unsupported URL scheme in `audio-cpp-baseurl': %s" url)))
     (replace-regexp-in-string "/+\\'" "" url)))
 
 (defun audio-cpp--join-url (base path)
@@ -525,11 +601,72 @@ ROUTE is relative to `/v1/audio', for example \"transcriptions\" or
   (or (url-port (url-generic-parse-url (audio-cpp--base-url)))
       8080))
 
+(defun audio-cpp--escape-curl-config-value (value)
+  "Escape VALUE for a quoted curl config string."
+  (replace-regexp-in-string
+   "[\"\n\r\\]"
+   (lambda (match)
+     (pcase match
+       ("\n" "")
+       ("\r" "")
+       (_ (concat "\\" match))))
+   value t t))
+
+(defun audio-cpp--cleanup-auth-config ()
+  "Delete `audio-cpp--auth-config-file' if it exists."
+  (when (and (stringp audio-cpp--auth-config-file)
+             (file-exists-p audio-cpp--auth-config-file))
+    (ignore-errors (delete-file audio-cpp--auth-config-file)))
+  (setq audio-cpp--auth-config-file nil))
+
 (defun audio-cpp--auth-headers ()
-  "Return curl arguments for the configured API key."
+  "Return curl arguments for the configured API key.
+Writes the bearer token to a mode-0600 curl config file so the key is
+not exposed in process command-line arguments."
   (when (and (stringp audio-cpp-api-key)
              (not (string-empty-p audio-cpp-api-key)))
-    (list "-H" (concat "Authorization: Bearer " audio-cpp-api-key))))
+    (audio-cpp--cleanup-auth-config)
+    (let ((file (with-file-modes #o600
+                  (make-temp-file "audio-cpp-curl-" nil ".conf"))))
+      (with-temp-file file
+        (insert (format "header = \"Authorization: Bearer %s\"\n"
+                        (audio-cpp--escape-curl-config-value
+                         audio-cpp-api-key))))
+      (setq audio-cpp--auth-config-file file)
+      (list "--config" file))))
+
+(defun audio-cpp--prepare-temp-file ()
+  "Return a safe WAV file path for the current recording session."
+  (if (and (stringp audio-cpp-temp-file)
+           (not (string-empty-p audio-cpp-temp-file)))
+      (let ((file (expand-file-name audio-cpp-temp-file)))
+        (when (file-symlink-p file)
+          (user-error "Refusing to write to symlink `audio-cpp-temp-file': %s"
+                      file))
+        (setq audio-cpp--session-temp-file file
+              audio-cpp--session-temp-owned nil)
+        file)
+    (let ((file (with-file-modes #o600
+                  (make-temp-file "emacs-audio-cpp-" nil ".wav"))))
+      (setq audio-cpp--session-temp-file file
+            audio-cpp--session-temp-owned t)
+      file)))
+
+(defun audio-cpp--active-temp-file ()
+  "Return the WAV file path for the active session."
+  (or audio-cpp--session-temp-file
+      (and (stringp audio-cpp-temp-file)
+           (expand-file-name audio-cpp-temp-file))
+      (audio-cpp--prepare-temp-file)))
+
+(defun audio-cpp--quote-curl-file (file)
+  "Format FILE for curl's `-F file=@...' argument."
+  (let ((expanded (expand-file-name file)))
+    (if (string-match-p "[,;\"\\]" expanded)
+        (concat "@\""
+                (replace-regexp-in-string "\\([\"\\]\\)" "\\\\\\1" expanded)
+                "\"")
+      (concat "@" expanded))))
 
 (defun audio-cpp--required-model ()
   "Return `audio-cpp-model' or signal a helpful error."
@@ -578,6 +715,25 @@ through the server's `/v1/models' response."
     (if (audio-cpp--model-path-p model)
         (audio-cpp--resolve-model-id model)
       model)))
+
+(defun audio-cpp--model-mode ()
+  "Return the configured mode of the selected model, or nil.
+The value is a string such as \"offline\" or \"streaming\"."
+  (let* ((id (audio-cpp--model-id))
+         (cached (assoc id audio-cpp--model-mode-cache)))
+    (if cached
+        (cdr cached)
+      (let* ((entries (audio-cpp--fetch-model-entries))
+             (entry (cl-find-if (lambda (item)
+                                  (equal (alist-get 'id item) id))
+                                entries))
+             (mode (alist-get 'mode entry)))
+        (push (cons id mode) audio-cpp--model-mode-cache)
+        mode))))
+
+(defun audio-cpp--streaming-model-p ()
+  "Return non-nil when the selected model uses streaming mode."
+  (equal (audio-cpp--model-mode) "streaming"))
 
 (defun audio-cpp--language-field ()
   "Return the language code to send, or nil to omit the field."
@@ -1046,6 +1202,7 @@ audio.cpp."
       "-hide_banner" "-loglevel" "error" "-nostdin"
       ,@(unless audio-cpp--input-file
           (list "-f" audio-cpp-input-format))
+      ,@audio-cpp-ffmpeg-input-args
       "-i" ,input
       ,@(when (and (not audio-cpp--input-file)
                    audio-cpp-recording-timeout)
@@ -1068,52 +1225,57 @@ audio.cpp."
   (when audio-cpp-insert-text-at-point
     (with-current-buffer audio-cpp--point-buffer
       (setq audio-cpp--marker (point-marker))))
-  (if audio-cpp--input-file
-      (message "audio-cpp: preparing media file")
-    (message "audio-cpp: recording audio")
-    (audio-cpp--setup-mode-line :show 'recording))
-  (if (and audio-cpp--input-file
-           (string= (expand-file-name audio-cpp--input-file)
-                    (expand-file-name audio-cpp-temp-file)))
-      (audio-cpp--transcribe-audio)
-    (let ((errors (get-buffer-create audio-cpp--ffmpeg-log-buffer-name)))
-      (with-current-buffer errors (erase-buffer))
-      (setq audio-cpp--recording-process
-            (make-process
-             :name "audio-cpp-record"
-             :command (audio-cpp--record-command audio-cpp-temp-file)
-             :connection-type 'pipe
-             :buffer nil
-             :stderr errors
-             :coding 'binary
-             :noquery t
-             :sentinel
-             (lambda (_process event)
-               (audio-cpp--setup-mode-line :hide 'recording)
-               (audio-cpp--hide-recording-overlay)
-               (cond
-                ((or (string= event "finished\n")
-                     (string= event "terminated\n")
-                     ;; FFmpeg exits with 255 when its input is terminated.
-                     (string= event "exited abnormally with code 255\n"))
-                 (when (file-exists-p audio-cpp-temp-file)
-                   (ignore-errors
-                     (set-file-modes audio-cpp-temp-file #o600 'nofollow)))
-                 (audio-cpp--transcribe-audio))
-                ((string-match-p "exited abnormally with code [0-9]+\n" event)
-                 (if audio-cpp--input-file
+  (let ((temp-file (audio-cpp--prepare-temp-file)))
+    (if audio-cpp--input-file
+        (message "audio-cpp: preparing media file")
+      (message "audio-cpp: recording audio")
+      (audio-cpp--setup-mode-line :show 'recording))
+    (if (and audio-cpp--input-file
+             (string= (expand-file-name audio-cpp--input-file)
+                      (expand-file-name temp-file)))
+        (audio-cpp--transcribe-audio)
+      (let ((errors (get-buffer-create audio-cpp--ffmpeg-log-buffer-name)))
+        (with-current-buffer errors (erase-buffer))
+        (setq audio-cpp--recording-process
+              (make-process
+               :name "audio-cpp-record"
+               :command (audio-cpp--record-command temp-file)
+               :connection-type 'pipe
+               :buffer nil
+               :stderr errors
+               :coding 'binary
+               :noquery t
+               :sentinel
+               (lambda (_process event)
+                 (audio-cpp--setup-mode-line :hide 'recording)
+                 (audio-cpp--hide-recording-overlay)
+                 (cond
+                  ((or (string= event "finished\n")
+                       (string= event "terminated\n")
+                       ;; FFmpeg exits with 255 when its input is terminated.
+                       (string= event "exited abnormally with code 255\n"))
+                   (when (file-exists-p temp-file)
+                     (ignore-errors
+                       (set-file-modes temp-file #o600 'nofollow)))
+                   (condition-case err
+                       (audio-cpp--transcribe-audio)
+                     (error
+                      (audio-cpp--report-failure "%s" (error-message-string err))
+                      (audio-cpp--cleanup-transcription))))
+                  ((string-match-p "exited abnormally with code [0-9]+\n" event)
+                   (if audio-cpp--input-file
+                       (audio-cpp--report-failure
+                        "%s" (audio-cpp--ffmpeg-error-message
+                              "FFmpeg could not convert the media file"))
                      (audio-cpp--report-failure
                       "%s" (audio-cpp--ffmpeg-error-message
-                            "FFmpeg could not convert the media file"))
-                   (audio-cpp--report-failure
-                    "%s" (audio-cpp--ffmpeg-error-message
-                          "FFmpeg could not record audio")))
-                 (audio-cpp--cleanup-transcription))
-                ((string-match-p "\\(?:killed\\|interrupt\\)" event)
-                 (audio-cpp--cleanup-transcription)
-                 (message "audio-cpp: recording cancelled"))))))
-      (unless audio-cpp--input-file
-        (audio-cpp--show-recording-overlay)))))
+                            "FFmpeg could not record audio")))
+                   (audio-cpp--cleanup-transcription))
+                  ((string-match-p "\\(?:killed\\|interrupt\\)" event)
+                   (audio-cpp--cleanup-transcription)
+                   (message "audio-cpp: recording cancelled"))))))
+        (unless audio-cpp--input-file
+          (audio-cpp--show-recording-overlay))))))
 
 (defun audio-cpp--transcription-fields (file &optional stream)
   "Return multipart fields for transcribing FILE.
@@ -1121,7 +1283,7 @@ audio.cpp."
 When STREAM is non-nil add `stream=true'."
   (append
    (list (cons "model" (audio-cpp--model-id))
-         (cons "file" (concat "@" (expand-file-name file))))
+         (cons "file" (audio-cpp--quote-curl-file file)))
    (when (audio-cpp--language-field)
      (list (cons "language" (audio-cpp--language-field))))
    (when (and (stringp audio-cpp-prompt)
@@ -1200,7 +1362,7 @@ output when STREAM is non-nil."
           (make-process
            :name "audio-cpp-transcription"
            :command (audio-cpp--transcription-command
-                     audio-cpp-temp-file
+                     (audio-cpp--active-temp-file)
                      audio-cpp--details-request
                      audio-cpp--stream-request)
            :connection-type 'pipe
@@ -1212,19 +1374,24 @@ output when STREAM is non-nil."
 
 ;;; Delivering results
 
+(defun audio-cpp--sanitize-terminal-text (text)
+  "Strip terminal control characters from TEXT."
+  (replace-regexp-in-string "[\000-\010\013-\037\177-\237]" "" (or text "")))
+
 (defun audio-cpp--insert-text (text)
   "Insert TEXT according to the current major mode."
   (let ((mode major-mode))
     (cond
      ((eq mode 'ghostel-mode)
       (when (fboundp 'ghostel-send-string)
-        (ghostel-send-string text)))
+        (ghostel-send-string (audio-cpp--sanitize-terminal-text text))))
      ((eq mode 'vterm-mode)
       (when (fboundp 'vterm-send-string)
-        (vterm-send-string text)))
+        (vterm-send-string (audio-cpp--sanitize-terminal-text text))))
      ((eq mode 'eat-mode)
       (when (and (fboundp 'eat-term-send-string) (boundp 'eat-terminal))
-        (eat-term-send-string eat-terminal text)))
+        (eat-term-send-string eat-terminal
+                              (audio-cpp--sanitize-terminal-text text))))
      ((eq mode 'exwm-mode)
       (when (fboundp 'exwm-input--fake-key)
         (kill-new text)
@@ -1266,8 +1433,62 @@ output when STREAM is non-nil."
             (run-hooks 'audio-cpp-after-insert-hook)))
       (audio-cpp--show-transcript-buffer text))))
 
+(defun audio-cpp--dictation-buffer-p ()
+  "Return non-nil when normal dictation editing works in this buffer."
+  (not (memq major-mode '(ghostel-mode vterm-mode eat-mode exwm-mode))))
+
+(defun audio-cpp--insert-dictation-result (text)
+  "Insert TEXT as dictation at the original marker.
+Handle spoken commands, corrections, structure and cursor placement."
+  (let* ((marker-buffer (and (markerp audio-cpp--marker)
+                             (marker-buffer audio-cpp--marker)))
+         (buffer (or (and (buffer-live-p marker-buffer) marker-buffer)
+                     (and (buffer-live-p audio-cpp--point-buffer)
+                          audio-cpp--point-buffer))))
+    (cond
+     ((and audio-cpp-insert-text-at-point buffer
+           (buffer-live-p buffer)
+           (with-current-buffer buffer (audio-cpp--dictation-buffer-p)))
+      (with-current-buffer buffer
+        (goto-char (if (and marker-buffer
+                            (eq marker-buffer buffer)
+                            (marker-position audio-cpp--marker))
+                       audio-cpp--marker
+                     (point)))
+        (let ((beg (point))
+              end)
+          (setq end (audio-cpp-insert-dictation text))
+          (set-marker audio-cpp--marker (point))
+          (pcase audio-cpp-return-cursor
+            ((or 'start 't) (goto-char beg))
+            ('end (goto-char end)))
+          (run-hooks 'audio-cpp-after-insert-hook))))
+     (audio-cpp-insert-text-at-point
+      (audio-cpp--insert-result (audio-cpp-apply-corrections text)))
+     (t
+      (audio-cpp--show-transcript-buffer
+       (audio-cpp-apply-corrections text))))))
+
+(defun audio-cpp--run-command-result (text)
+  "Run TEXT as a voice command in the original buffer."
+  (let* ((marker-buffer (and (markerp audio-cpp--marker)
+                             (marker-buffer audio-cpp--marker)))
+         (buffer (or (and (buffer-live-p marker-buffer) marker-buffer)
+                     (and (buffer-live-p audio-cpp--point-buffer)
+                          audio-cpp--point-buffer))))
+    (unless (buffer-live-p buffer)
+      (user-error "The buffer for this command is gone"))
+    (with-current-buffer buffer
+      (when (and (eq marker-buffer buffer)
+                 (marker-position audio-cpp--marker))
+        (goto-char audio-cpp--marker))
+      (unless (audio-cpp-run-command-text text)
+        (message "audio-cpp: not a command: %s" text))
+      (set-marker audio-cpp--marker (point))
+      (run-hooks 'audio-cpp-after-insert-hook))))
+
 (defun audio-cpp--deliver-text (text)
-  "Run the post-processing hooks on TEXT and insert the result."
+  "Run the post-processing hooks on TEXT and insert or run the result."
   (let ((buffer (get-buffer-create audio-cpp--stdout-buffer-name)))
     (with-current-buffer buffer
       (erase-buffer)
@@ -1287,7 +1508,9 @@ output when STREAM is non-nil."
       ;; A hook may intentionally discard the transcript by emptying the
       ;; buffer; in that case do not insert anything.
       (unless (string-empty-p text)
-        (audio-cpp--insert-result text)))))
+        (if audio-cpp--command-request
+            (audio-cpp--run-command-result text)
+          (audio-cpp--insert-dictation-result text))))))
 
 (defun audio-cpp--deliver-result (result)
   "Store RESULT and deliver its text and details."
@@ -1305,11 +1528,19 @@ output when STREAM is non-nil."
 (defun audio-cpp--cleanup-transcription ()
   "Clean up after transcription finishes or is cancelled."
   (audio-cpp--hide-recording-overlay)
+  (audio-cpp--cleanup-auth-config)
+  (when (and audio-cpp--session-temp-owned
+             (stringp audio-cpp--session-temp-file)
+             (file-exists-p audio-cpp--session-temp-file))
+    (ignore-errors (delete-file audio-cpp--session-temp-file)))
   (set-marker audio-cpp--marker nil)
   (setq audio-cpp--point-buffer nil
         audio-cpp--input-file nil
+        audio-cpp--session-temp-file nil
+        audio-cpp--session-temp-owned nil
         audio-cpp--details-request nil
-        audio-cpp--stream-request nil)
+        audio-cpp--stream-request nil
+        audio-cpp--command-request nil)
   ;; Keep the output buffers after a failure so the raw server response and
   ;; curl diagnostics remain inspectable.
   (unless audio-cpp--last-error
@@ -1375,8 +1606,9 @@ not start a new request."
     t)
    (t nil)))
 
-(defun audio-cpp--start-session (file details)
-  "Start a transcription session for FILE with DETAILS."
+(defun audio-cpp--start-session (file details &optional command)
+  "Start a transcription session for FILE with DETAILS.
+When COMMAND is non-nil, treat the transcription as a voice command."
   (audio-cpp--validate-transcription-settings details)
   (cond
    ((process-live-p audio-cpp--live-process)
@@ -1399,6 +1631,7 @@ not start a new request."
     (audio-cpp--ensure-server))
   (setq audio-cpp--details-request details
         audio-cpp--stream-request (and audio-cpp-stream t)
+        audio-cpp--command-request command
         audio-cpp--last-error nil)
   (audio-cpp--record-audio))
 
@@ -1410,11 +1643,20 @@ With prefix ARG, transcribe a media file instead of recording.  This
 DWIM command stops an active recording, cancels a running
 transcription, or stops live capture when invoked again.
 
-The model id is taken from `audio-cpp-model'.  Use
-`audio-cpp-select-model' to pick one from the server."
+When the selected model is configured for streaming and
+`audio-cpp-dictation-streaming' is non-nil, dictation uses the live
+endpoint and words appear while you speak.  The model id is taken from
+`audio-cpp-model'.  Use `audio-cpp-select-model' to pick one from the
+server."
   (interactive "P")
   (unless (audio-cpp--handle-active-session)
-    (audio-cpp--start-session (audio-cpp--arg-file arg) audio-cpp-details)))
+    (let ((file (audio-cpp--arg-file arg)))
+      (if (and (null file)
+               (not audio-cpp-details)
+               audio-cpp-dictation-streaming
+               (condition-case nil (audio-cpp--streaming-model-p) (error nil)))
+          (audio-cpp--start-live)
+        (audio-cpp--start-session file audio-cpp-details)))))
 
 ;;;###autoload
 (defun audio-cpp-file ()
@@ -1438,6 +1680,48 @@ to choose a media file.  The result is available afterwards through
   "Transcribe a media file using the detailed endpoint."
   (interactive)
   (audio-cpp-run-details '(4)))
+
+;;;###autoload
+(defun audio-cpp-run-command (&optional arg)
+  "Record a voice command and run it.
+With prefix ARG, read a media file containing the command instead."
+  (interactive "P")
+  (unless (audio-cpp--handle-active-session)
+    (audio-cpp--start-session (audio-cpp--arg-file arg) nil t)))
+
+(defun audio-cpp--recording-p ()
+  "Return non-nil when either live or file recording is active."
+  (or (process-live-p audio-cpp--live-process)
+      (process-live-p audio-cpp--recording-process)))
+
+(defun audio-cpp--toggle-recording (mode)
+  "Toggle recording for MODE, either `dictate' or `command'."
+  (cond
+   ((process-live-p audio-cpp--live-process)
+    (audio-cpp--stop-live))
+   ((process-live-p audio-cpp--recording-process)
+    (interrupt-process audio-cpp--recording-process))
+   ((process-live-p audio-cpp--transcribing-process)
+    (message "audio-cpp: still transcribing"))
+   ((eq mode 'command)
+    (audio-cpp--start-session nil nil t))
+   ((and audio-cpp-dictation-streaming
+         (condition-case nil (audio-cpp--streaming-model-p) (error nil)))
+    (audio-cpp--start-live))
+   (t
+    (audio-cpp--start-session nil nil))))
+
+;;;###autoload
+(defun audio-cpp-dictate ()
+  "Start or stop dictation; held down, dictate until released."
+  (interactive)
+  (audio-cpp--voice-key 'dictate))
+
+;;;###autoload
+(defun audio-cpp-command ()
+  "Start or stop a voice command; held down, command until released."
+  (interactive)
+  (audio-cpp--voice-key 'command))
 
 ;;; Live transcription
 
@@ -1493,6 +1777,7 @@ to choose a media file.  The result is available afterwards through
       "-hide_banner" "-loglevel" "error" "-nostdin"
       ,@(unless audio-cpp--input-file
           (list "-f" audio-cpp-input-format))
+      ,@audio-cpp-ffmpeg-input-args
       "-i" ,input
       ,@(when (and (not audio-cpp--input-file)
                    audio-cpp-recording-timeout)
@@ -1501,39 +1786,172 @@ to choose a media file.  The result is available afterwards through
       "-ac" ,(number-to-string audio-cpp-channels)
       "-f" "s16le" "-")))
 
+(defun audio-cpp--live-hide-provisional ()
+  "Remove the live provisional overlay and its settle timer."
+  (when (overlayp audio-cpp--live-overlay)
+    (delete-overlay audio-cpp--live-overlay))
+  (setq audio-cpp--live-overlay nil)
+  (when (timerp audio-cpp--live-settle-timer)
+    (cancel-timer audio-cpp--live-settle-timer))
+  (setq audio-cpp--live-settle-timer nil))
+
+(defun audio-cpp--live-provisional-face (text)
+  "Return the face for provisional TEXT."
+  (if (and audio-cpp-wake-word-commands
+           (string-match-p
+            (concat "\\`\\s-*" (audio-cpp--wake-regexp)) text))
+      'audio-cpp-provisional-command
+    'audio-cpp-provisional))
+
+(defun audio-cpp--live-show-provisional ()
+  "Show `audio-cpp--live-provisional' at the insertion marker."
+  (let ((buffer (and (markerp audio-cpp--marker)
+                     (marker-buffer audio-cpp--marker))))
+    (when (and audio-cpp-live-inline
+               audio-cpp-insert-text-at-point
+               (buffer-live-p buffer)
+               (marker-position audio-cpp--marker))
+      (with-current-buffer buffer
+        (let ((position (marker-position audio-cpp--marker))
+              (text audio-cpp--live-provisional))
+          (if (string-empty-p text)
+              (progn
+                (audio-cpp--live-hide-provisional)
+                (when (process-live-p audio-cpp--live-input-process)
+                  (audio-cpp--show-recording-overlay)))
+            (audio-cpp--hide-recording-overlay)
+            (unless (overlayp audio-cpp--live-overlay)
+              (setq audio-cpp--live-overlay
+                    (make-overlay position position buffer t t)))
+            (move-overlay audio-cpp--live-overlay position position buffer)
+            (let* ((face (audio-cpp--live-provisional-face text))
+                   (command (eq face 'audio-cpp-provisional-command))
+                   (icon (cond
+                          (command "▶ ")
+                          (audio-cpp-recording-indicator
+                           (concat audio-cpp-recording-indicator " "))
+                          (t ""))))
+              (overlay-put
+               audio-cpp--live-overlay 'before-string
+               (concat (propertize icon 'face face)
+                       (propertize text 'face face))))))))))
+
+(defun audio-cpp--live-commit-provisional ()
+  "Commit provisional live text into the target buffer."
+  (let ((text audio-cpp--live-provisional))
+    (when (and (not (string-empty-p text))
+               audio-cpp-insert-text-at-point
+               (markerp audio-cpp--marker)
+               (buffer-live-p (marker-buffer audio-cpp--marker)))
+      (with-current-buffer (marker-buffer audio-cpp--marker)
+        (goto-char audio-cpp--marker)
+        (unless (and (markerp audio-cpp--live-commit-start)
+                     (marker-buffer audio-cpp--live-commit-start))
+          (setq audio-cpp--live-commit-start (copy-marker (point))))
+        (let ((pieces (audio-cpp--split-wake
+                       (audio-cpp-apply-corrections text))))
+          (audio-cpp-insert-dictation text)
+          (when (cl-some (lambda (piece) (eq (car piece) 'command)) pieces)
+            (setq audio-cpp--live-commit-start nil)))
+        (set-marker audio-cpp--marker (point))
+        (setq audio-cpp--live-inline-inserted t)))
+    (when (not (string-empty-p text))
+      (setq audio-cpp--live-raw-committed
+            (concat audio-cpp--live-raw-committed text)))
+    (setq audio-cpp--live-provisional "")
+    (audio-cpp--live-hide-provisional)
+    (audio-cpp--live-show-provisional)))
+
+(defun audio-cpp--live-schedule-settle ()
+  "Commit live provisional text after `audio-cpp-live-settle-delay'."
+  (when (timerp audio-cpp--live-settle-timer)
+    (cancel-timer audio-cpp--live-settle-timer))
+  (when (and audio-cpp-live-inline
+             (not (string-empty-p audio-cpp--live-provisional)))
+    (setq audio-cpp--live-settle-timer
+          (run-at-time audio-cpp-live-settle-delay nil
+                       (lambda ()
+                         (setq audio-cpp--live-settle-timer nil)
+                         (audio-cpp--live-commit-provisional))))))
+
+(defun audio-cpp-live-flush ()
+  "Commit any provisional live text immediately.
+This is used before a key pressed during streaming dictation."
+  (interactive)
+  (when (process-live-p audio-cpp--live-process)
+    (audio-cpp--live-commit-provisional)))
+
+(defun audio-cpp--live-note-delta (text)
+  "Add live delta TEXT to the provisional transcription."
+  (setq audio-cpp--live-provisional
+        (concat audio-cpp--live-provisional (or text "")))
+  (audio-cpp--live-show-provisional)
+  (audio-cpp--live-schedule-settle))
+
+(defun audio-cpp--live-note-done (full)
+  "Handle the final live text FULL."
+  (setq full (or full audio-cpp--live-text ""))
+  (setq audio-cpp--live-text full)
+  (let ((committed audio-cpp--live-raw-committed))
+    (cond
+     ((string-prefix-p committed full)
+      (setq audio-cpp--live-provisional (substring full (length committed)))
+      (audio-cpp--live-commit-provisional))
+     ((string-prefix-p full committed)
+      (setq audio-cpp--live-provisional "")
+      (audio-cpp--live-commit-provisional))
+     ((and (not (string-empty-p committed))
+           (markerp audio-cpp--live-commit-start)
+           (marker-buffer audio-cpp--live-commit-start)
+           (markerp audio-cpp--marker)
+           (eq (marker-buffer audio-cpp--live-commit-start)
+               (marker-buffer audio-cpp--marker)))
+      (with-current-buffer (marker-buffer audio-cpp--marker)
+        (let ((start (marker-position audio-cpp--live-commit-start))
+              (end (marker-position audio-cpp--marker)))
+          (when (and start end (<= start end))
+            (delete-region start end)
+            (set-marker audio-cpp--marker start))))
+      (setq audio-cpp--live-raw-committed ""
+            audio-cpp--live-provisional full)
+      (audio-cpp--live-commit-provisional))
+     (t
+      (setq audio-cpp--live-provisional full)
+      (audio-cpp--live-commit-provisional)))))
+
 (defun audio-cpp--live-display ()
   "Update the live transcription buffer."
-  (let ((buffer (get-buffer-create audio-cpp-live-buffer-name)))
-    (with-current-buffer buffer
-      (let ((inhibit-read-only t))
-        (erase-buffer)
-        (insert (if (string-empty-p audio-cpp--live-text)
-                    "Listening..."
-                  audio-cpp--live-text))
-        (when audio-cpp--live-partial
-          (insert "\n\n[partial] " audio-cpp--live-partial))
-        (goto-char (point-max))))
-    (when (and audio-cpp-live-display-buffer
-               (not audio-cpp--live-displayed))
-      (setq audio-cpp--live-displayed t)
-      (display-buffer buffer))))
+  (when (or (not audio-cpp-live-inline)
+            (get-buffer audio-cpp-live-buffer-name))
+    (let ((buffer (get-buffer-create audio-cpp-live-buffer-name)))
+      (with-current-buffer buffer
+        (let ((inhibit-read-only t))
+          (erase-buffer)
+          (insert (if (string-empty-p audio-cpp--live-text)
+                      "Listening..."
+                    audio-cpp--live-text))
+          (when audio-cpp--live-partial
+            (insert "\n\n[partial] " audio-cpp--live-partial))
+          (goto-char (point-max))))
+      (when (and audio-cpp-live-display-buffer
+                 (not audio-cpp-live-inline)
+                 (not audio-cpp--live-displayed))
+        (setq audio-cpp--live-displayed t)
+        (display-buffer buffer)))))
 
 (defun audio-cpp--live-handle-event (event)
   "Update live state from EVENT."
   (let ((type (alist-get 'type event)))
     (cond
      ((equal type "transcript.text.delta")
-      (setq audio-cpp--live-text
-            (concat audio-cpp--live-text
-                    (or (alist-get 'delta event) "")))
+      (audio-cpp--live-note-delta (or (alist-get 'delta event) ""))
       (audio-cpp--live-display))
      ((equal type "transcript.text.partial")
       (setq audio-cpp--live-partial (alist-get 'text event))
       (audio-cpp--live-display))
      ((equal type "transcript.text.done")
-      (setq audio-cpp--live-text (or (alist-get 'text event)
-                                     audio-cpp--live-text)
-            audio-cpp--live-partial nil)
+      (setq audio-cpp--live-partial nil)
+      (audio-cpp--live-note-done (alist-get 'text event))
       (audio-cpp--live-display))
      ((equal type "diarization.delta")
       (setq audio-cpp--live-turns
@@ -1587,7 +2005,16 @@ to choose a media file.  The result is available afterwards through
                    (result (if (string-empty-p (string-trim raw))
                                (list (cons 'text audio-cpp--live-text))
                              (audio-cpp--parse-sse-result raw))))
-              (audio-cpp--deliver-result result))
+              (if (and audio-cpp-live-inline
+                       audio-cpp-insert-text-at-point
+                       (markerp audio-cpp--marker)
+                       (buffer-live-p (marker-buffer audio-cpp--marker)))
+                  (progn
+                    (setq audio-cpp--last-result result)
+                    (audio-cpp--live-note-done
+                     (audio-cpp--result-text result))
+                    (message "audio-cpp: live transcription finished"))
+                (audio-cpp--deliver-result result)))
           (error
            (unless audio-cpp--last-error
              (audio-cpp--report-failure "%s" (error-message-string err))))))
@@ -1601,6 +2028,7 @@ to choose a media file.  The result is available afterwards through
   "Send EOF to curl on a normal EVENT, or report failure."
   (cond
    ((string= event "finished\n")
+    (audio-cpp--live-commit-provisional)
     (audio-cpp--hide-recording-overlay)
     (when (process-live-p audio-cpp--live-process)
       (condition-case nil
@@ -1616,11 +2044,15 @@ to choose a media file.  The result is available afterwards through
 
 (defun audio-cpp--cleanup-live ()
   "Clean up live transcription processes and buffers."
+  (audio-cpp--live-hide-provisional)
   (audio-cpp--hide-recording-overlay)
+  (audio-cpp--cleanup-auth-config)
   (when (process-live-p audio-cpp--live-input-process)
     (ignore-errors (delete-process audio-cpp--live-input-process)))
   (when (process-live-p audio-cpp--live-process)
     (ignore-errors (delete-process audio-cpp--live-process)))
+  (when (markerp audio-cpp--live-commit-start)
+    (set-marker audio-cpp--live-commit-start nil))
   (setq audio-cpp--live-process nil
         audio-cpp--live-input-process nil
         audio-cpp--live-pending ""
@@ -1628,6 +2060,11 @@ to choose a media file.  The result is available afterwards through
         audio-cpp--live-partial nil
         audio-cpp--live-turns nil
         audio-cpp--live-displayed nil
+        audio-cpp--live-provisional ""
+        audio-cpp--live-raw-committed ""
+        audio-cpp--live-inline-inserted nil
+        audio-cpp--live-commit-start nil
+        audio-cpp--command-request nil
         audio-cpp--input-file nil
         audio-cpp--point-buffer nil)
   (set-marker audio-cpp--marker nil)
@@ -1649,6 +2086,7 @@ to choose a media file.  The result is available afterwards through
 If FFmpeg has already stopped but curl is still waiting for the
 server, a second invocation offers to kill the hanging request."
   (let ((curl audio-cpp--live-process))
+    (audio-cpp--live-commit-provisional)
     (audio-cpp--hide-recording-overlay)
     (cond
      ((process-live-p audio-cpp--live-input-process)
@@ -1659,7 +2097,8 @@ server, a second invocation offers to kill the hanging request."
           (error nil)))
       (message "audio-cpp: stopping live transcription"))
      ((process-live-p curl)
-      (when (yes-or-no-p "Live transcription is still running, kill it?")
+      (when (or noninteractive
+                (yes-or-no-p "Live transcription is still running, kill it?"))
         (kill-process curl))))))
 
 (defun audio-cpp--start-live ()
@@ -1676,6 +2115,9 @@ server, a second invocation offers to kill the hanging request."
   (when (eq audio-cpp-server-mode 'local)
     (audio-cpp--ensure-server))
   (audio-cpp--hide-recording-overlay)
+  (audio-cpp--live-hide-provisional)
+  (when (markerp audio-cpp--live-commit-start)
+    (set-marker audio-cpp--live-commit-start nil))
   (setq audio-cpp--point-buffer (current-buffer)
         audio-cpp--input-file nil
         audio-cpp--live-text ""
@@ -1683,6 +2125,11 @@ server, a second invocation offers to kill the hanging request."
         audio-cpp--live-partial nil
         audio-cpp--live-turns nil
         audio-cpp--live-displayed nil
+        audio-cpp--live-provisional ""
+        audio-cpp--live-raw-committed ""
+        audio-cpp--live-inline-inserted nil
+        audio-cpp--live-commit-start nil
+        audio-cpp--command-request nil
         audio-cpp--last-error nil)
   (run-hooks 'audio-cpp-before-transcription-hook)
   (when audio-cpp-insert-text-at-point
@@ -1696,37 +2143,42 @@ server, a second invocation offers to kill the hanging request."
     (with-current-buffer output (erase-buffer))
     (with-current-buffer errors (erase-buffer))
     (with-current-buffer ffmpeg-errors (erase-buffer))
-    (setq audio-cpp--live-process
-          (make-process
-           :name "audio-cpp-live"
-           :command curl-command
-           :connection-type 'pipe
-           :buffer output
-           :stderr errors
-           :coding '(utf-8 . binary)
-           :noquery t
-           :filter #'audio-cpp--live-filter
-           :sentinel #'audio-cpp--live-sentinel))
-    (audio-cpp--live-display)
-    (audio-cpp--setup-mode-line :show 'recording)
-    (setq ffmpeg
-          (make-process
-           :name "audio-cpp-live-input"
-           :command ffmpeg-command
-           :connection-type 'pipe
-           :buffer nil
-           :stderr ffmpeg-errors
-           :coding 'binary
-           :noquery t
-           :filter
-           (lambda (_process chunk)
-             (when (process-live-p audio-cpp--live-process)
-               (ignore-errors
-                 (process-send-string audio-cpp--live-process chunk))))
-           :sentinel #'audio-cpp--live-input-sentinel))
-    (setq audio-cpp--live-input-process ffmpeg)
-    (audio-cpp--show-recording-overlay)
-    (message "audio-cpp: live transcription started; call `audio-cpp-run-live' again to stop")))
+    (condition-case err
+        (progn
+          (setq audio-cpp--live-process
+                (make-process
+                 :name "audio-cpp-live"
+                 :command curl-command
+                 :connection-type 'pipe
+                 :buffer output
+                 :stderr errors
+                 :coding '(utf-8 . binary)
+                 :noquery t
+                 :filter #'audio-cpp--live-filter
+                 :sentinel #'audio-cpp--live-sentinel))
+          (audio-cpp--live-display)
+          (audio-cpp--setup-mode-line :show 'recording)
+          (setq ffmpeg
+                (make-process
+                 :name "audio-cpp-live-input"
+                 :command ffmpeg-command
+                 :connection-type 'pipe
+                 :buffer nil
+                 :stderr ffmpeg-errors
+                 :coding 'binary
+                 :noquery t
+                 :filter
+                 (lambda (_process chunk)
+                   (when (process-live-p audio-cpp--live-process)
+                     (ignore-errors
+                       (process-send-string audio-cpp--live-process chunk))))
+                 :sentinel #'audio-cpp--live-input-sentinel))
+          (setq audio-cpp--live-input-process ffmpeg)
+          (audio-cpp--show-recording-overlay)
+          (message "audio-cpp: live transcription started; call `audio-cpp-run-live' again to stop"))
+      (error
+       (audio-cpp--cleanup-live)
+       (signal (car err) (cdr err))))))
 
 ;;;###autoload
 (defun audio-cpp-run-live ()
@@ -1751,10 +2203,12 @@ server.  `audio-cpp-run-live' handles the stop when called again."
   (let ((url (audio-cpp--v1-url "models")))
     (with-temp-buffer
       (let ((status
-             (apply #'call-process audio-cpp-curl-program nil t nil
-                    (append (list "--silent" "--fail" "--max-time" "10")
-                            (audio-cpp--auth-headers)
-                            (list url)))))
+             (unwind-protect
+                 (apply #'call-process audio-cpp-curl-program nil t nil
+                        (append (list "--silent" "--fail" "--max-time" "10")
+                                (audio-cpp--auth-headers)
+                                (list url)))
+               (audio-cpp--cleanup-auth-config))))
         (unless (eq status 0)
           (user-error "Could not fetch models from %s" url))
         (let* ((json (audio-cpp--parse-json (buffer-string)))
@@ -1911,11 +2365,13 @@ JSON-FILE contains the request body."
                   ((string-match-p "\\(?:killed\\|terminated\\)" event)
                    (message "audio-cpp: speech request cancelled")))
                (ignore-errors (delete-file json-file))
+               (audio-cpp--cleanup-auth-config)
                (unless (string= event "finished\n")
                  (ignore-errors (delete-file output-file))))))
         (error
          (ignore-errors (delete-file json-file))
          (ignore-errors (delete-file output-file))
+         (audio-cpp--cleanup-auth-config)
          (signal (car err) (cdr err)))))))
 
 (defun audio-cpp--play-file (file)
@@ -1959,6 +2415,8 @@ prompt for text.  Uses `audio-cpp-tts-model' (or `audio-cpp-model'),
   "Generate and play speech for the region between START and END."
   (interactive "r")
   (audio-cpp--speak (buffer-substring-no-properties start end)))
+
+(require 'audio-cpp-hold)
 
 (provide 'audio-cpp)
 ;;; audio-cpp.el ends here

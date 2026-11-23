@@ -113,9 +113,20 @@
   (audio-cpp-test--with-settings
     (let ((audio-cpp-prompt "audio.cpp @ home")
           (audio-cpp-api-key "secret"))
-      (let ((command (audio-cpp--transcription-command "/tmp/a.wav")))
-        (should (member "prompt=audio.cpp @ home" command))
-        (should (member "Authorization: Bearer secret" command))))))
+      (unwind-protect
+          (let ((command (audio-cpp--transcription-command "/tmp/a.wav")))
+            (should (member "prompt=audio.cpp @ home" command))
+            (should (member "--config" command))
+            (should (stringp audio-cpp--auth-config-file))
+            (should (file-exists-p audio-cpp--auth-config-file))
+            (should-not (cl-find-if (lambda (arg)
+                                      (string-match-p "secret" arg))
+                                    command))
+            (with-temp-buffer
+              (insert-file-contents audio-cpp--auth-config-file)
+              (should (string-match-p
+                       "Authorization: Bearer secret" (buffer-string)))))
+        (audio-cpp--cleanup-auth-config)))))
 
 (ert-deftest audio-cpp-test-required-model ()
   (audio-cpp-test--with-settings
@@ -309,12 +320,17 @@
 (ert-deftest audio-cpp-test-speech-command ()
   (audio-cpp-test--with-settings
     (let ((audio-cpp-api-key "secret"))
-      (let ((command (audio-cpp--speech-command "/tmp/req.json" "/tmp/out.wav")))
-        (should (member "Authorization: Bearer secret" command))
-        (should (member "Content-Type: application/json" command))
-        (should (member "@/tmp/req.json" command))
-        (should (member "/tmp/out.wav" command))
-        (should (member "http://127.0.0.1:8080/v1/audio/speech" command))))))
+      (unwind-protect
+          (let ((command (audio-cpp--speech-command "/tmp/req.json" "/tmp/out.wav")))
+            (should (member "--config" command))
+            (should-not (cl-find-if (lambda (arg)
+                                      (string-match-p "secret" arg))
+                                    command))
+            (should (member "Content-Type: application/json" command))
+            (should (member "@/tmp/req.json" command))
+            (should (member "/tmp/out.wav" command))
+            (should (member "http://127.0.0.1:8080/v1/audio/speech" command)))
+        (audio-cpp--cleanup-auth-config)))))
 
 (ert-deftest audio-cpp-test-server-command ()
   (audio-cpp-test--with-settings
@@ -505,6 +521,179 @@
       (should-error
        (audio-cpp--model-id "/home/user/models/Other/model.gguf")
        :type 'user-error))))
+
+(defvar audio-cpp-test-custom-result nil)
+
+(ert-deftest audio-cpp-test-parse-number ()
+  (should (= (audio-cpp-parse-number "42") 42))
+  (should (= (audio-cpp-parse-number "forty two") 42))
+  (should (= (audio-cpp-parse-number "one hundred and five") 105))
+  (should (= (audio-cpp--count nil) 1))
+  (should-not (audio-cpp-parse-number "five hundred hundred" t t)))
+
+(ert-deftest audio-cpp-test-corrections ()
+  (let ((audio-cpp-corrections-learned '(("maggot" . "Magit")))
+        (audio-cpp-corrections nil))
+    (should (equal (audio-cpp-apply-corrections "open maggot now")
+                   "open Magit now")))
+  (let ((audio-cpp-corrections-learned nil)
+        (audio-cpp-corrections '(("in it yell" . "init.el"))))
+    (should (equal (audio-cpp-apply-corrections "open in it yell")
+                   "open init.el"))))
+
+(ert-deftest audio-cpp-test-command-chain ()
+  (with-temp-buffer
+    (org-mode)
+    (insert "hello world")
+    (goto-char (point-max))
+    (should (audio-cpp-run-command-text
+             "select last word and then format bold"))
+    (should (equal (buffer-string) "hello *world*"))))
+
+(ert-deftest audio-cpp-test-target-and-replace ()
+  (with-temp-buffer
+    (org-mode)
+    (insert "alpha beta gamma beta")
+    (goto-char (point-min))
+    (should (audio-cpp-run-command-text
+             "replace beta with delta in whole buffer"))
+    (should (equal (buffer-string) "alpha delta gamma delta")))
+  (with-temp-buffer
+    (org-mode)
+    (insert "one two three four")
+    (goto-char (point-max))
+    (should (audio-cpp-run-command-text "delete last two words"))
+    (should (equal (buffer-string) "one two "))))
+
+(ert-deftest audio-cpp-test-structure-dictation ()
+  (with-temp-buffer
+    (org-mode)
+    (audio-cpp-insert-dictation "First. New heading. Next steps. Body.")
+    (should (string-match-p "\\* Next steps" (buffer-string)))
+    (should (string-match-p "Body\\." (buffer-string))))
+  (with-temp-buffer
+    (org-mode)
+    (audio-cpp-insert-dictation "New item, buy milk. New item, call mum.")
+    (should (string-match-p "^- Buy milk" (buffer-string)))
+    (should (string-match-p "^- Call mum" (buffer-string)))))
+
+(ert-deftest audio-cpp-test-wake-command ()
+  (with-temp-buffer
+    (org-mode)
+    (insert "hello world")
+    (goto-char (point-max))
+    (let ((audio-cpp--last-dictation nil))
+      (audio-cpp-insert-dictation "okay select last word"))
+    (should (equal (buffer-string) "hello world"))
+    (should (equal (buffer-substring-no-properties
+                    (region-beginning) (region-end))
+                   "world"))))
+
+(ert-deftest audio-cpp-test-custom-command ()
+  (let ((audio-cpp-extra-commands
+         '(("say \\(.+\\)"
+            (lambda (word) (setq audio-cpp-test-custom-result word))
+            "say WORD")))
+        (audio-cpp-test-custom-result nil))
+    (should (audio-cpp-run-command-text "say hello"))
+    (should (equal audio-cpp-test-custom-result "hello"))))
+
+(ert-deftest audio-cpp-test-live-provisional ()
+  (with-temp-buffer
+    (insert "pre:")
+    (setq audio-cpp--marker (point-marker)
+          audio-cpp--live-provisional ""
+          audio-cpp--live-raw-committed ""
+          audio-cpp--live-inline-inserted nil
+          audio-cpp--live-commit-start nil)
+    (let ((audio-cpp-insert-text-at-point t)
+          (audio-cpp-live-inline t))
+      (unwind-protect
+          (progn
+            (audio-cpp--live-note-delta "hello ")
+            (should (equal audio-cpp--live-provisional "hello "))
+            (should (overlayp audio-cpp--live-overlay))
+            (audio-cpp--live-commit-provisional)
+            (should (equal (buffer-string) "pre:hello "))
+            (audio-cpp--live-note-done "hello world")
+            (should (equal (buffer-string) "pre:hello world")))
+        (audio-cpp--live-hide-provisional)
+        (when (markerp audio-cpp--live-commit-start)
+          (set-marker audio-cpp--live-commit-start nil))
+        (set-marker audio-cpp--marker nil))))
+  (with-temp-buffer
+    (insert "pre:")
+    (setq audio-cpp--marker (point-marker)
+          audio-cpp--live-provisional ""
+          audio-cpp--live-raw-committed ""
+          audio-cpp--live-inline-inserted nil
+          audio-cpp--live-commit-start nil)
+    (let ((audio-cpp-insert-text-at-point t)
+          (audio-cpp-live-inline t))
+      (unwind-protect
+          (progn
+            (audio-cpp--live-note-delta "hello ")
+            (audio-cpp--live-commit-provisional)
+            (should (equal (buffer-string) "pre:hello "))
+            (audio-cpp--live-note-done "Hello.")
+            (should (equal (buffer-string) "pre:Hello.")))
+        (audio-cpp--live-hide-provisional)
+        (when (markerp audio-cpp--live-commit-start)
+          (set-marker audio-cpp--live-commit-start nil))
+        (set-marker audio-cpp--marker nil)))))
+
+(ert-deftest audio-cpp-test-security-helpers ()
+  (let ((audio-cpp-baseurl "file:///etc/passwd"))
+    (should-error (audio-cpp--base-url) :type 'user-error))
+  (should (equal (audio-cpp--quote-curl-file "/tmp/a.wav") "@/tmp/a.wav"))
+  (should (equal (audio-cpp--quote-curl-file "/tmp/a,b;c.wav")
+                 "@\"/tmp/a,b;c.wav\""))
+  (should (equal (audio-cpp--sanitize-terminal-text "hi\e[31m\nthere\a")
+                 "hi[31m\nthere")))
+
+(ert-deftest audio-cpp-test-run-command-confirmation ()
+  (let ((ran nil))
+    (cl-letf (((symbol-function 'y-or-n-p) (lambda (_prompt) nil))
+              ((symbol-function 'call-interactively)
+               (lambda (cmd) (setq ran cmd))))
+      (let ((audio-cpp-confirm-run-command t)
+            (audio-cpp-safe-commands nil))
+        (audio-cpp-cmd-run-command "forward char")
+        (should-not ran))
+      (let ((audio-cpp-confirm-run-command t)
+            (audio-cpp-safe-commands '(forward-char)))
+        (audio-cpp-cmd-run-command "forward char")
+        (should (eq ran 'forward-char))))))
+
+(ert-deftest audio-cpp-test-hold-basics ()
+  (should (audio-cpp--typing-command-p 'self-insert-command))
+  (should-not (audio-cpp--typing-command-p 'ignore))
+  (unwind-protect
+      (progn
+        (audio-cpp-mode 1)
+        (should (eq (lookup-key audio-cpp-mode-map (kbd "<f7>"))
+                    'audio-cpp-voice-key)))
+    (audio-cpp-mode -1)))
+
+(ert-deftest audio-cpp-test-format-toggle ()
+  (with-temp-buffer
+    (org-mode)
+    (insert "hello world")
+    (goto-char (point-max))
+    (should (audio-cpp-run-command-text "format bold last word"))
+    (should (equal (buffer-string) "hello *world*"))
+    (should (audio-cpp-run-command-text "format bold last word"))
+    (should (equal (buffer-string) "hello world"))))
+
+(ert-deftest audio-cpp-test-command-wake-prefix ()
+  (with-temp-buffer
+    (org-mode)
+    (insert "hello world")
+    (goto-char (point-max))
+    (should (audio-cpp-run-command-text "okay select last word"))
+    (should (equal (buffer-substring-no-properties
+                    (region-beginning) (region-end))
+                   "world"))))
 
 (provide 'audio-cpp-test)
 ;;; audio-cpp-test.el ends here
