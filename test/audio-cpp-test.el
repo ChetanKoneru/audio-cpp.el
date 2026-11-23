@@ -1,0 +1,510 @@
+;;; audio-cpp-test.el --- Tests for audio-cpp.el -*- lexical-binding: t; -*-
+
+;; Copyright (C) 2026 audio-cpp.el contributors.
+
+;; This file is NOT part of GNU Emacs.
+
+;; This program is free software; you can redistribute it and/or modify
+;; it under the terms of the GNU General Public License as published by
+;; the Free Software Foundation, either version 3 of the License, or (at
+;; your option) any later version.
+
+;;; Commentary:
+;;
+;; Run with: emacs -Q --batch -L . -L test -l test/audio-cpp-test.el \
+;;           -f ert-run-tests-batch-and-exit
+
+;;; Code:
+
+(require 'ert)
+(require 'audio-cpp)
+
+(defmacro audio-cpp-test--with-settings (&rest body)
+  "Run BODY with deterministic request settings."
+  (declare (indent 0))
+  `(let ((audio-cpp-model "qwen3-asr")
+         (audio-cpp-language "en")
+         (audio-cpp-prompt nil)
+         (audio-cpp-api-key nil)
+         (audio-cpp-baseurl "http://127.0.0.1:8080")
+         (audio-cpp-server-mode 'remote)
+         (audio-cpp-curl-program "curl")
+         (audio-cpp-ffmpeg-program "ffmpeg")
+         (audio-cpp-sample-rate 16000)
+         (audio-cpp-channels 1)
+         (audio-cpp-tts-model nil)
+         (audio-cpp-tts-voice nil)
+         (audio-cpp-tts-options nil)
+         (audio-cpp-tts-response-format nil)
+         (audio-cpp-live-query-params nil))
+     ,@body))
+
+(ert-deftest audio-cpp-test-api-url ()
+  (audio-cpp-test--with-settings
+    (should (equal (audio-cpp--api-url "transcriptions")
+                   "http://127.0.0.1:8080/v1/audio/transcriptions"))
+    (let ((audio-cpp-baseurl "http://127.0.0.1:8080/"))
+      (should (equal (audio-cpp--api-url "speech")
+                     "http://127.0.0.1:8080/v1/audio/speech")))
+    (let ((audio-cpp-baseurl "https://api.openai.com/v1"))
+      (should (equal (audio-cpp--api-url "transcriptions")
+                     "https://api.openai.com/v1/audio/transcriptions")))
+    (let ((audio-cpp-baseurl "https://example.test/v1/audio"))
+      (should (equal (audio-cpp--api-url "transcriptions")
+                     "https://example.test/v1/audio/transcriptions")))))
+
+(ert-deftest audio-cpp-test-v1-url ()
+  (audio-cpp-test--with-settings
+    (should (equal (audio-cpp--v1-url "models")
+                   "http://127.0.0.1:8080/v1/models"))
+    (let ((audio-cpp-baseurl "http://localhost:9000/v1"))
+      (should (equal (audio-cpp--v1-url "models")
+                     "http://localhost:9000/v1/models")))
+    (let ((audio-cpp-baseurl "http://localhost:9000/v1/audio"))
+      (should (equal (audio-cpp--v1-url "models")
+                     "http://localhost:9000/v1/models")))))
+
+(ert-deftest audio-cpp-test-health-url ()
+  (audio-cpp-test--with-settings
+    (should (equal (audio-cpp--health-url)
+                   "http://127.0.0.1:8080/health"))
+    (let ((audio-cpp-baseurl "https://api.openai.com/v1"))
+      (should (equal (audio-cpp--health-url)
+                     "https://api.openai.com/health")))))
+
+(ert-deftest audio-cpp-test-transcription-command-plain ()
+  (audio-cpp-test--with-settings
+    (let ((command (audio-cpp--transcription-command "/tmp/a.wav")))
+      (should (member "--form-string" command))
+      (should (member "model=qwen3-asr" command))
+      (should (member "language=en" command))
+      (should (member "-F" command))
+      (should (member "file=@/tmp/a.wav" command))
+      (should (member "http://127.0.0.1:8080/v1/audio/transcriptions" command))
+      (should-not (member "stream=true" command))
+      (should-not (member "--no-buffer" command))
+      (should-not (member "prompt=" command)))))
+
+(ert-deftest audio-cpp-test-transcription-command-details-and-stream ()
+  (audio-cpp-test--with-settings
+    (let ((command (audio-cpp--transcription-command
+                    "/tmp/a.wav" t nil)))
+      (should (member "http://127.0.0.1:8080/v1/audio/transcriptions/details"
+                      command)))
+    (let ((command (audio-cpp--transcription-command
+                    "/tmp/a.wav" nil t)))
+      (should (member "--no-buffer" command))
+      (should (member "stream=true" command)))))
+
+(ert-deftest audio-cpp-test-transcription-language-auto-omitted ()
+  (audio-cpp-test--with-settings
+    (let ((audio-cpp-language "auto"))
+      (let ((command (audio-cpp--transcription-command "/tmp/a.wav")))
+        (should-not (cl-find-if (lambda (item)
+                                  (string-prefix-p "language=" item))
+                                command))))
+    (let ((audio-cpp-language nil))
+      (let ((command (audio-cpp--transcription-command "/tmp/a.wav")))
+        (should-not (cl-find-if (lambda (item)
+                                  (string-prefix-p "language=" item))
+                                command))))))
+
+(ert-deftest audio-cpp-test-transcription-prompt-and-auth ()
+  (audio-cpp-test--with-settings
+    (let ((audio-cpp-prompt "audio.cpp @ home")
+          (audio-cpp-api-key "secret"))
+      (let ((command (audio-cpp--transcription-command "/tmp/a.wav")))
+        (should (member "prompt=audio.cpp @ home" command))
+        (should (member "Authorization: Bearer secret" command))))))
+
+(ert-deftest audio-cpp-test-required-model ()
+  (audio-cpp-test--with-settings
+    (let ((audio-cpp-model nil))
+      (should-error (audio-cpp--required-model) :type 'user-error))))
+
+(ert-deftest audio-cpp-test-parse-plain-response ()
+  (let ((result (audio-cpp--parse-transcription-response
+                 "{\"text\":\" hello world \",\"timing\":{\"wall_ms\":12.5}}")))
+    (should (equal (audio-cpp--result-text result) "hello world"))
+    (should (equal (alist-get 'wall_ms (alist-get 'timing result)) 12.5)))
+  (should-error (audio-cpp--parse-transcription-response "not json")))
+
+(ert-deftest audio-cpp-test-parse-sse-deltas-and-done ()
+  (let* ((raw (concat
+               "data: {\"type\":\"transcript.text.delta\",\"delta\":\"hello\"}\n\n"
+               "data: {\"type\":\"transcript.text.delta\",\"delta\":\" world\"}\n\n"
+               "data: {\"type\":\"transcript.text.done\",\"text\":\"hello world\","
+               "\"language\":\"en\",\"timing\":{\"wall_ms\":8.0}}\n\n"
+               "data: [DONE]\n\n"))
+         (result (audio-cpp--parse-sse-result raw)))
+    (should (equal (audio-cpp--result-text result) "hello world"))
+    (should (equal (alist-get 'language result) "en"))
+    (should (equal (alist-get 'wall_ms (alist-get 'timing result)) 8.0))))
+
+(ert-deftest audio-cpp-test-parse-sse-partial-is-provisional ()
+  (let* ((raw (concat
+               "data: {\"type\":\"transcript.text.partial\",\"text\":\"helo\"}\n\n"
+               "data: {\"type\":\"transcript.text.partial\",\"text\":\"hello\"}\n\n"
+               "data: {\"type\":\"transcript.text.done\",\"text\":\"hello\"}\n\n"))
+         (result (audio-cpp--parse-sse-result raw)))
+    (should (equal (audio-cpp--result-text result) "hello"))))
+
+(ert-deftest audio-cpp-test-parse-sse-diarization ()
+  (let* ((raw (concat
+               "data: {\"type\":\"diarization.delta\",\"speaker_turns\":"
+               "[{\"start_sample\":0,\"end_sample\":16000,\"speaker_id\":\"speaker_0\"}]}\n\n"
+               "data: {\"type\":\"diarization.done\",\"speaker_turns\":"
+               "[{\"start_sample\":0,\"end_sample\":16000,\"speaker_id\":\"speaker_0\"}],"
+               "\"sample_rate\":16000}\n\n"
+               "data: [DONE]\n\n"))
+         (result (audio-cpp--parse-sse-result raw)))
+    (should (equal (audio-cpp--result-text result) ""))
+    (should (= (length (alist-get 'speaker_turns result)) 1))
+    (should (equal (alist-get 'sample_rate result) 16000))))
+
+(ert-deftest audio-cpp-test-parse-sse-error-event ()
+  (should-error
+   (audio-cpp--parse-sse-result
+    "data: {\"type\":\"error\",\"error\":{\"message\":\"model is busy\"}}\n\n")
+   :type 'error))
+
+(ert-deftest audio-cpp-test-format-result ()
+  (let* ((result
+          '((text . "hello world")
+            (language . "en")
+            (sample_rate . 16000)
+            (timing . ((wall_ms . 412.7)
+                       (audio_duration_ms . 2400.0)
+                       (rtf . 0.17)))
+            (words . (((word . "hello")
+                       (start_sample . 0)
+                       (end_sample . 16000)
+                       (confidence . 0.98))))
+            (speaker_turns . (((speaker_id . "speaker_0")
+                               (start_sample . 0)
+                               (end_sample . 32000)
+                               (confidence . 0.9))))))
+         (formatted (audio-cpp--format-result result)))
+    (should (string-match-p "hello world" formatted))
+    (should (string-match-p "Language: en" formatted))
+    (should (string-match-p "RTF 0.17" formatted))
+    (should (string-match-p "0.00-1.00s  hello (0.98)" formatted))
+    (should (string-match-p "speaker_0  0.00-2.00s (0.90)" formatted))))
+
+(ert-deftest audio-cpp-test-record-command-from-device ()
+  (audio-cpp-test--with-settings
+    (let ((audio-cpp--input-file nil)
+          (audio-cpp-input-format "pulse")
+          (audio-cpp-input-device "default")
+          (audio-cpp-recording-timeout 5))
+      (let ((command (audio-cpp--record-command "/tmp/x.wav")))
+        (should (equal (car command) "ffmpeg"))
+        (should (member "-f" command))
+        (should (member "pulse" command))
+        (should (member "-t" command))
+        (should (member "5" command))
+        (should (equal (car (last command)) "/tmp/x.wav"))))))
+
+(ert-deftest audio-cpp-test-record-command-from-file ()
+  (audio-cpp-test--with-settings
+    (let ((audio-cpp--input-file "/tmp/input.mp3")
+          (audio-cpp-input-format "pulse")
+          (audio-cpp-input-device "default")
+          (audio-cpp-recording-timeout 5))
+      (let ((command (audio-cpp--record-command "/tmp/x.wav")))
+        (should-not (member "-f" command))
+        (should-not (member "-t" command))
+        (should (member "/tmp/input.mp3" command))))))
+
+(ert-deftest audio-cpp-test-live-url ()
+  (audio-cpp-test--with-settings
+    (let ((audio-cpp-language "en-US")
+          (audio-cpp-prompt "hot words & spelling"))
+      (let ((url (audio-cpp--live-url)))
+        (should (string-prefix-p
+                 "http://127.0.0.1:8080/v1/audio/transcriptions/live?"
+                 url))
+        (should (string-match-p "model=qwen3-asr" url))
+        (should (string-match-p "sample_rate=16000" url))
+        (should (string-match-p "channels=1" url))
+        (should (string-match-p "sample_format=s16le" url))
+        (should (string-match-p "language=en-US" url))
+        (should (string-match-p
+                 "prompt=hot%20words%20%26%20spelling" url))))
+    (let ((audio-cpp-live-query-params
+           '(("idle_timeout_ms" . "60000")
+             ("sample_rate" . "48000"))))
+      (let ((url (audio-cpp--live-url)))
+        (should (string-match-p "idle_timeout_ms=60000" url))
+        (should (string-match-p "sample_rate=48000" url))
+        (should-not (string-match-p "sample_rate=16000" url))))))
+
+(ert-deftest audio-cpp-test-speech-json ()
+  (audio-cpp-test--with-settings
+    (let* ((audio-cpp-tts-model "kokoro")
+           (audio-cpp-tts-voice "af_heart")
+           (audio-cpp-tts-options '((instruct . "A calm narrator.")))
+           (json (audio-cpp--speech-json "Hello."))
+           (parsed (audio-cpp--parse-json json)))
+      (should (equal (alist-get 'model parsed) "kokoro"))
+      (should (equal (alist-get 'input parsed) "Hello."))
+      (should (equal (alist-get 'voice parsed) "af_heart"))
+      (should (equal (alist-get 'instruct (alist-get 'options parsed))
+                     "A calm narrator.")))
+    (let* ((audio-cpp-tts-options '(:seed 42))
+           (parsed (audio-cpp--parse-json
+                    (audio-cpp--speech-json "Hi"))))
+      (should (equal (alist-get 'seed (alist-get 'options parsed)) 42)))))
+
+(ert-deftest audio-cpp-test-insert-result-at-point ()
+  (with-temp-buffer
+    (insert "before ")
+    (setq audio-cpp--point-buffer (current-buffer))
+    (setq audio-cpp--marker (point-marker))
+    (goto-char (point-min))
+    (let ((audio-cpp-insert-text-at-point t)
+          (audio-cpp-return-cursor 'start)
+          (audio-cpp-after-insert-hook nil))
+      (audio-cpp--insert-result "after"))
+    (should (equal (buffer-string) "before after"))
+    (should (= (point) 8))))
+
+(ert-deftest audio-cpp-test-insert-result-to-buffer ()
+  (let ((audio-cpp-insert-text-at-point nil)
+        (audio-cpp-display-transcription-buffer nil)
+        (audio-cpp-transcription-buffer-name-function
+         #'audio-cpp--simple-transcription-buffer-name)
+        (audio-cpp-after-insert-hook nil))
+    (unwind-protect
+        (progn
+          (audio-cpp--insert-result "transcript")
+          (should (equal (with-current-buffer "*audio-cpp-transcription*"
+                           (buffer-string))
+                         "transcript")))
+      (when (get-buffer "*audio-cpp-transcription*")
+        (kill-buffer "*audio-cpp-transcription*")))))
+
+(ert-deftest audio-cpp-test-error-message ()
+  (should (equal (audio-cpp--error-message
+                  "{\"error\":{\"message\":\"model is busy\"}}")
+                 "model is busy"))
+  (should (equal (audio-cpp--error-message
+                  "{\"error\":\"bad request\"}")
+                 "bad request"))
+  (should-not (audio-cpp--error-message "not json")))
+
+(ert-deftest audio-cpp-test-live-command ()
+  (audio-cpp-test--with-settings
+    (let ((command (audio-cpp--live-command)))
+      (should (member "-T" command))
+      (should (member "-" command))
+      (should (member "Expect:" command))
+      (should (member "POST" command))
+      (should (cl-find-if (lambda (item)
+                            (string-prefix-p
+                             "http://127.0.0.1:8080/v1/audio/transcriptions/live?"
+                             item))
+                          command)))))
+
+(ert-deftest audio-cpp-test-speech-command ()
+  (audio-cpp-test--with-settings
+    (let ((audio-cpp-api-key "secret"))
+      (let ((command (audio-cpp--speech-command "/tmp/req.json" "/tmp/out.wav")))
+        (should (member "Authorization: Bearer secret" command))
+        (should (member "Content-Type: application/json" command))
+        (should (member "@/tmp/req.json" command))
+        (should (member "/tmp/out.wav" command))
+        (should (member "http://127.0.0.1:8080/v1/audio/speech" command))))))
+
+(ert-deftest audio-cpp-test-server-command ()
+  (audio-cpp-test--with-settings
+    (let ((audio-cpp-server-command "/bin/sh")
+          (audio-cpp-server-config "/tmp/server.json")
+          (audio-cpp-server-args '("--no-ui"))
+          (audio-cpp-baseurl "http://127.0.0.1:9999"))
+      (let ((command (audio-cpp--server-command)))
+        (should (equal (car command) "/bin/sh"))
+        (should (member "--config" command))
+        (should (member "/tmp/server.json" command))
+        (should (member "--host" command))
+        (should (member "127.0.0.1" command))
+        (should (member "--port" command))
+        (should (member "9999" command))
+        (should (member "--no-ui" command))))))
+
+(ert-deftest audio-cpp-test-validation ()
+  (audio-cpp-test--with-settings
+    (let ((audio-cpp-server-mode 'openai))
+      (should-error (audio-cpp--validate-transcription-settings nil)
+                    :type 'user-error))
+    (let ((audio-cpp-stream t))
+      (should-error (audio-cpp--validate-transcription-settings t)
+                    :type 'user-error))))
+
+(ert-deftest audio-cpp-test-json-options ()
+  (should (equal (audio-cpp--json-options '(:seed 42 :instruct "calm"))
+                 '(("seed" . 42) ("instruct" . "calm"))))
+  (should (equal (audio-cpp--json-options '(("seed" . 1)))
+                 '(("seed" . 1))))
+  (should-not (audio-cpp--json-options nil)))
+
+(ert-deftest audio-cpp-test-format-timing ()
+  (should (equal (audio-cpp--format-timing
+                  '((wall_ms . 12.5)
+                    (audio_duration_ms . 1000.0)
+                    (rtf . 0.01)))
+                 "wall 12.5 ms, audio 1000.0 ms, RTF 0.01"))
+  (should (equal (audio-cpp--format-timing '((ttft_ms . 120.008)))
+                 "TTFT 120.0 ms"))
+  (should-not (audio-cpp--format-timing '((unknown . 1))))
+  (should-not (audio-cpp--format-timing nil))
+  (let ((formatted (audio-cpp--format-result
+                    '((text . "hello")
+                      (timing . ((ttft_ms . 120.0)))))))
+    (should (string-match-p "TTFT 120.0 ms" formatted))
+    (should-not (string-match-p "Timing:\n" formatted))))
+
+(ert-deftest audio-cpp-test-format-span-invalid-rate ()
+  (should (equal (audio-cpp--format-span '((start_sample . 160)) 0) "?"))
+  (should (equal (audio-cpp--format-span '((start_sample . 160)) -1) "?"))
+  (should (equal (audio-cpp--format-span
+                  '((start_sample . 0) (end_sample . 160))
+                  16000)
+                 "0.00-0.01s")))
+
+(ert-deftest audio-cpp-test-after-transcription-hook-resets-point ()
+  (let ((audio-cpp-insert-text-at-point nil)
+        (audio-cpp-display-transcription-buffer nil)
+        (audio-cpp-transcription-buffer-name-function
+         (lambda () "*audio-cpp-test-hook*"))
+        (audio-cpp-after-transcription-hook
+         (list (lambda ()
+                 (insert "A")
+                 (goto-char (point-max)))
+               (lambda ()
+                 (insert "B")))))
+    (unwind-protect
+        (progn
+          (audio-cpp--deliver-text "x")
+          (should (equal (with-current-buffer "*audio-cpp-test-hook*"
+                           (buffer-string))
+                         "BAx")))
+      (when (get-buffer "*audio-cpp-test-hook*")
+        (kill-buffer "*audio-cpp-test-hook*")))))
+
+(ert-deftest audio-cpp-test-after-transcription-hook-can-discard ()
+  (let ((audio-cpp-insert-text-at-point nil)
+        (audio-cpp-display-transcription-buffer nil)
+        (audio-cpp-transcription-buffer-name-function
+         (lambda () "*audio-cpp-test-discard*"))
+        (audio-cpp-after-transcription-hook
+         (list (lambda () (erase-buffer)))))
+    (unwind-protect
+        (progn
+          (audio-cpp--deliver-text "x")
+          (should-not (get-buffer "*audio-cpp-test-discard*")))
+      (when (get-buffer "*audio-cpp-test-discard*")
+        (kill-buffer "*audio-cpp-test-discard*")))))
+
+(ert-deftest audio-cpp-test-details-not-auto-displayed ()
+  (let ((audio-cpp-insert-text-at-point nil)
+        (audio-cpp-display-transcription-buffer nil)
+        (audio-cpp-transcription-buffer-name-function
+         (lambda () "*audio-cpp-test-details*"))
+        (audio-cpp-result-buffer-name "*audio-cpp-test-result*")
+        (audio-cpp-after-transcription-hook nil)
+        (audio-cpp--details-request t))
+    (unwind-protect
+        (progn
+          (audio-cpp--deliver-result
+           '((text . "hello")
+             (words . (((word . "hello"))))))
+          (should-not (get-buffer "*audio-cpp-test-result*")))
+      (when (get-buffer "*audio-cpp-test-details*")
+        (kill-buffer "*audio-cpp-test-details*"))
+      (when (get-buffer "*audio-cpp-test-result*")
+        (kill-buffer "*audio-cpp-test-result*")))))
+
+(ert-deftest audio-cpp-test-recording-overlay ()
+  (with-temp-buffer
+    (insert "abc")
+    (setq audio-cpp--marker (point-marker))
+    (let ((audio-cpp-recording-indicator "MIC")
+          (audio-cpp-insert-text-at-point t))
+      (unwind-protect
+          (progn
+            (audio-cpp--show-recording-overlay)
+            (should (overlayp audio-cpp--recording-overlay))
+            (should (equal (overlay-get audio-cpp--recording-overlay
+                                        'before-string)
+                           (propertize "MIC" 'face 'warning)))
+            (audio-cpp--hide-recording-overlay)
+            (should-not audio-cpp--recording-overlay))
+        (audio-cpp--hide-recording-overlay)
+        (set-marker audio-cpp--marker nil)))))
+
+(ert-deftest audio-cpp-test-cleanup-live-preserves-error-buffers ()
+  (let ((audio-cpp--last-error "boom")
+        (audio-cpp-live-buffer-name "*audio-cpp-test-live*")
+        (audio-cpp--live-process nil)
+        (audio-cpp--live-input-process nil))
+    (get-buffer-create audio-cpp-live-buffer-name)
+    (get-buffer-create audio-cpp--stdout-buffer-name)
+    (get-buffer-create audio-cpp--stderr-buffer-name)
+    (unwind-protect
+        (progn
+          (audio-cpp--cleanup-live)
+          (should (buffer-live-p (get-buffer audio-cpp-live-buffer-name)))
+          (should (buffer-live-p (get-buffer audio-cpp--stdout-buffer-name)))
+          (should (buffer-live-p (get-buffer audio-cpp--stderr-buffer-name))))
+      (dolist (name (list audio-cpp-live-buffer-name
+                          audio-cpp--stdout-buffer-name
+                          audio-cpp--stderr-buffer-name))
+        (when (get-buffer name)
+          (kill-buffer name))))))
+
+(ert-deftest audio-cpp-test-handle-active-session ()
+  (let ((audio-cpp--transcribing-process nil)
+        (audio-cpp--recording-process 'recording)
+        (audio-cpp--live-process nil)
+        interrupted)
+    (cl-letf (((symbol-function 'process-live-p)
+               (lambda (process) (eq process 'recording)))
+              ((symbol-function 'interrupt-process)
+               (lambda (process) (setq interrupted process))))
+      (should (audio-cpp--handle-active-session))
+      (should (eq interrupted 'recording))))
+  (let ((audio-cpp--transcribing-process 'transcribing)
+        (audio-cpp--recording-process nil)
+        (audio-cpp--live-process nil)
+        killed)
+    (cl-letf (((symbol-function 'process-live-p)
+               (lambda (process) (eq process 'transcribing)))
+              ((symbol-function 'yes-or-no-p)
+               (lambda (&rest _) t))
+              ((symbol-function 'kill-process)
+               (lambda (process) (setq killed process))))
+      (should (audio-cpp--handle-active-session))
+      (should (eq killed 'transcribing)))))
+
+(ert-deftest audio-cpp-test-model-path-resolution ()
+  (should (audio-cpp--model-path-p
+           "/home/user/models/Parakeet-Dir/parakeet-f16.gguf"))
+  (should (audio-cpp--model-path-p "~/models/model.gguf"))
+  (should-not (audio-cpp--model-path-p "parakeet-tdt-0.6b-v3"))
+  (let ((entries '(((id . "parakeet")
+                    (path . "/home/user/models/Parakeet-Dir")))))
+    (cl-letf (((symbol-function 'audio-cpp--fetch-model-entries)
+               (lambda () entries)))
+      (should (equal
+               (audio-cpp--model-id
+                "/home/user/models/Parakeet-Dir/parakeet-f16.gguf")
+               "parakeet"))
+      (should (equal (audio-cpp--model-id "parakeet")
+                     "parakeet"))
+      (should-error
+       (audio-cpp--model-id "/home/user/models/Other/model.gguf")
+       :type 'user-error))))
+
+(provide 'audio-cpp-test)
+;;; audio-cpp-test.el ends here
