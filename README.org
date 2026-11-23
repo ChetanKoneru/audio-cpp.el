@@ -1,58 +1,63 @@
-# audio-cpp.el
+#+title: audio-cpp.el
+#+options: toc:nil
 
-`audio-cpp.el` brings speech-to-text and text-to-speech into Emacs through
-the [audio.cpp](https://github.com/0xShug0/audio.cpp) HTTP server. It is a
-port of [natrys/whisper.el](https://github.com/natrys/whisper.el) with
+=audio-cpp.el= brings speech-to-text and text-to-speech into Emacs
+through the [[https://github.com/0xShug0/audio.cpp][audio.cpp]] HTTP
+server. It is a port of
+[[https://github.com/natrys/whisper.el][natrys/whisper.el]] with
 dictation, tap/hold, and voice-command ergonomics adapted from
-[thndrbrrr/earwig](https://github.com/thndrbrrr/earwig).
+[[https://github.com/thndrbrrr/earwig][thndrbrrr/earwig]].
 
 The package talks to the documented audio.cpp routes:
 
-| Feature | Endpoint |
-|---|---|
-| Transcription | `POST /v1/audio/transcriptions` (multipart) |
-| Word timestamps, speaker labels | `POST /v1/audio/transcriptions/details` |
-| Streamed transcription | `POST /v1/audio/transcriptions` with `stream=true` |
-| Live PCM transcription | `POST /v1/audio/transcriptions/live` |
-| Speech generation | `POST /v1/audio/speech` |
-| Model discovery | `GET /v1/models` |
-| Readiness | `GET /health` |
+| Feature                         | Endpoint                                           |
+|---------------------------------+----------------------------------------------------|
+| Transcription                   | =POST /v1/audio/transcriptions= (multipart)        |
+| Word timestamps, speaker labels | =POST /v1/audio/transcriptions/details=            |
+| Streamed transcription          | =POST /v1/audio/transcriptions= with =stream=true= |
+| Live PCM transcription          | =POST /v1/audio/transcriptions/live=               |
+| Speech generation               | =POST /v1/audio/speech=                            |
+| Model discovery                 | =GET /v1/models=                                   |
+| Readiness                       | =GET /health=                                      |
 
-Beyond transcription, the package includes Earwig-inspired dictation features:
+Beyond transcription, the package includes Earwig-inspired dictation
+features:
 
-- **Streaming at point:** provisional words appear while you speak and settle
-  at pauses when the model is a streaming model.
-- **Tap or hold:** `audio-cpp-mode` adds tap-to-talk and push-to-talk keys,
-  including holding the space bar.
-- **Voice commands:** select, delete, cut, copy, capitalize, format, replace,
-  move, navigate Emacs, and add Org/Markdown headings and list items by a verb
-  and a target.
-- **Commands while dictating:** pause, say "okay" and a command, then carry on.
-- **Learned corrections:** fix a misheard word once and reuse the correction.
-- **Custom commands:** a regexp, a function, and a help string each.
+- *Streaming at point:* provisional words appear while you speak and
+  settle at pauses when the model is a streaming model.
+- *Tap or hold:* =audio-cpp-mode= adds tap-to-talk and push-to-talk
+  keys, including holding the space bar.
+- *Voice commands:* select, delete, cut, copy, capitalize, format,
+  replace, move, navigate Emacs, and add Org/Markdown headings and list
+  items by a verb and a target.
+- *Commands while dictating:* pause, say "okay" and a command, then
+  carry on.
+- *Learned corrections:* fix a misheard word once and reuse the
+  correction.
+- *Custom commands:* a regexp, a function, and a help string each.
 
-## Requirements
+* Requirements
 
 - Emacs 27.1 or newer
-- `curl`
-- `ffmpeg` (recording and media-file conversion)
-- A running audio.cpp server, or a local `audiocpp_server` binary that Emacs
-  can start for you
-- `ffplay` (or another player) for the text-to-speech commands
+- =curl=
+- =ffmpeg= (recording and media-file conversion)
+- A running audio.cpp server, or a local =audiocpp_server= binary that
+  Emacs can start for you
+- =ffplay= (or another player) for the text-to-speech commands
 
-## Installation
+* Installation
 
-Put `audio-cpp.el`, `audio-cpp-commands.el`, `audio-cpp-hold.el` and
-`audio-cpp-languages.el` on your `load-path` and load the package:
+Put =audio-cpp.el=, =audio-cpp-commands.el=, =audio-cpp-hold.el= and
+=audio-cpp-languages.el= on your =load-path= and load the package:
 
-```elisp
+#+begin_src elisp
 (add-to-list 'load-path "/path/to/audio-cpp.el")
 (require 'audio-cpp)
-```
+#+end_src
 
-With `use-package`:
+With =use-package=:
 
-```elisp
+#+begin_src elisp
 (use-package audio-cpp
   :load-path "/path/to/audio-cpp.el"
   :custom
@@ -69,27 +74,28 @@ With `use-package`:
    ("C-c a c" . audio-cpp-run-command)
    ("C-c a e" . audio-cpp-correct)
    ("C-c a s" . audio-cpp-speak)))
-```
+#+end_src
 
-## Server setup
+* Server setup
 
-The server owns model loading. `audio-cpp-model` must be the `id` of a model
-entry in the server config, not the model family or the GGUF filename.
+The server owns model loading. =audio-cpp-model= must be the =id= of a
+model entry in the server config, not the model family or the GGUF
+filename.
 
-This checkout was developed and validated against this audio.cpp build and
-configuration:
+This checkout was developed and validated against this audio.cpp build
+and configuration:
 
-| Item | Path / value |
-|---|---|
-| Server binary | `~/git-repos/audio.cpp/build/linux-hip-release/bin/audiocpp_server` |
-| Server config | `~/git-repos/audio.cpp/server.json` |
-| Offline ASR | `qwen3-asr-1.7b`, `parakeet-tdt-0.6b-v3` |
-| Streaming ASR | `nemotron-3.5-asr-0.6b` (use `audio-cpp-language` `"en-US"`) |
-| Backend | `hip` |
+| Item          | Path / value                                                        |
+|---------------+---------------------------------------------------------------------|
+| Server binary | =~/git-repos/audio.cpp/build/linux-hip-release/bin/audiocpp_server= |
+| Server config | =~/git-repos/audio.cpp/server.json=                                 |
+| Offline ASR   | =qwen3-asr-1.7b=, =parakeet-tdt-0.6b-v3=                            |
+| Streaming ASR | =nemotron-3.5-asr-0.6b= (use =audio-cpp-language= ="en-US"=)        |
+| Backend       | =hip=                                                               |
 
-The config registers the ASR models under `models`:
+The config registers the ASR models under =models=:
 
-```json
+#+begin_example
 {
   "host": "127.0.0.1",
   "port": 8080,
@@ -120,158 +126,164 @@ The config registers the ASR models under `models`:
     }
   ]
 }
-```
+#+end_example
 
 Start it (keep the terminal open):
 
-```sh
+#+begin_src sh
 ~/git-repos/audio.cpp/build/linux-hip-release/bin/audiocpp_server \
   --config ~/git-repos/audio.cpp/server.json --ui-management
-```
+#+end_src
 
 If the server is already running, just check it:
 
-```sh
+#+begin_src sh
 curl --fail-with-body http://127.0.0.1:8080/health
 curl --fail-with-body http://127.0.0.1:8080/v1/models
-```
+#+end_src
 
-On a different machine, use any audio.cpp config; the package only needs the
-model `id` values you want to send. For a streaming model, keep an entry with
-`"mode": "streaming"` and use that id with `audio-cpp-stream` or
-`audio-cpp-run-live`. The audio.cpp server README and `examples/server/` have
-per-family configs.
+On a different machine, use any audio.cpp config; the package only needs
+the model =id= values you want to send. For a streaming model, keep an
+entry with ="mode": "streaming"= and use that id with =audio-cpp-stream=
+or =audio-cpp-run-live=. The audio.cpp server README and
+=examples/server/= have per-family configs.
 
-## Basic use
+* Basic use
 
-```elisp
+#+begin_src elisp
 (setq audio-cpp-baseurl "http://127.0.0.1:8080"
       audio-cpp-model "parakeet-tdt-0.6b-v3"
       audio-cpp-language "en")
-```
+#+end_src
 
-- `M-x audio-cpp-run` records from the microphone, then transcribes.  With a
-  model configured for streaming, words appear while you speak.
-- `C-u M-x audio-cpp-run` (or `M-x audio-cpp-file`) transcribes a media file.
-- Calling `audio-cpp-run` again while recording stops recording and uploads;
-  calling it while transcribing offers to cancel.
-- `M-x audio-cpp-select-model` fetches `/v1/models` and sets
-  `audio-cpp-model`.
-- `M-x audio-cpp-select-language` picks a common language code.
-- `M-x audio-cpp-run-details` records and uses the details endpoint;
-  `M-x audio-cpp-file-details` does the same for a file.
-- `M-x audio-cpp-show-last-result` shows the last response with word
+- =M-x audio-cpp-run= records from the microphone, then transcribes.
+  With a model configured for streaming, words appear while you speak.
+- =C-u M-x audio-cpp-run= (or =M-x audio-cpp-file=) transcribes a media
+  file.
+- Calling =audio-cpp-run= again while recording stops recording and
+  uploads; calling it while transcribing offers to cancel.
+- =M-x audio-cpp-select-model= fetches =/v1/models= and sets
+  =audio-cpp-model=.
+- =M-x audio-cpp-select-language= picks a common language code.
+- =M-x audio-cpp-run-details= records and uses the details endpoint;
+  =M-x audio-cpp-file-details= does the same for a file.
+- =M-x audio-cpp-show-last-result= shows the last response with word
   timestamps, segments and speaker turns.
 
-The transcript is inserted at point. While recording, a 🎤 overlay is shown at
-the insertion point; customize `audio-cpp-recording-indicator` to change it, or
-set it to nil to disable the overlay. If the buffer is read-only (and is not a
-`vterm`/`ghostel` buffer) the request is refused before recording. To put the
-text in a separate buffer instead:
+The transcript is inserted at point. While recording, a 🎤 overlay is
+shown at the insertion point; customize =audio-cpp-recording-indicator=
+to change it, or set it to nil to disable the overlay. If the buffer is
+read-only (and is not a =vterm=/=ghostel= buffer) the request is refused
+before recording. To put the text in a separate buffer instead:
 
-```elisp
+#+begin_src elisp
 (setq audio-cpp-insert-text-at-point nil)
-```
+#+end_src
 
-## Tap, hold, streaming and voice commands
+* Tap, hold, streaming and voice commands
 
-`M-x audio-cpp-mode` adds the voice keys:
+=M-x audio-cpp-mode= adds the voice keys:
 
-| Key | Tap | Hold |
-|---|---|---|
-| `F7` | start/stop dictation | dictate while held (with `audio-cpp-push-to-talk`) |
-| `F8` | start/stop a voice command | command while held |
-| `F9` | correct the word before point, or the selection | |
-| `SPC` | types a space | dictates while held (with `audio-cpp-push-to-talk`) |
+| Key   | Tap                                             | Hold                                                |
+|-------+-------------------------------------------------+-----------------------------------------------------|
+| =F7=  | start/stop dictation                            | dictate while held (with =audio-cpp-push-to-talk=)  |
+| =F8=  | start/stop a voice command                      | command while held                                  |
+| =F9=  | correct the word before point, or the selection |                                                     |
+| =SPC= | types a space                                   | dictates while held (with =audio-cpp-push-to-talk=) |
 
-```elisp
+#+begin_src elisp
 (setq audio-cpp-push-to-talk t)
 (audio-cpp-mode 1)
-```
+#+end_src
 
-The keys are customizable in `audio-cpp-toggle-keys`,
-`audio-cpp-push-to-talk-keys` and `audio-cpp-correct-keys`.  A key that types,
-such as space, is taken back when repeats show it was held; tapped, it still
-types.  Taps are distinguished from holds by key repeat, so use a key repeat
-shorter than `audio-cpp-hold-release-delay`.
+The keys are customizable in =audio-cpp-toggle-keys=,
+=audio-cpp-push-to-talk-keys= and =audio-cpp-correct-keys=. A key that
+types, such as space, is taken back when repeats show it was held;
+tapped, it still types. Taps are distinguished from holds by key repeat,
+so use a key repeat shorter than =audio-cpp-hold-release-delay=.
 
-### Streaming: words while you talk
+** Streaming: words while you talk
 
-When the selected model is configured with `"mode": "streaming"` and
-`audio-cpp-dictation-streaming` is on (the default), dictation uses the live
-endpoint.  Provisional text appears at point with a 🎤 mark and is committed
-after `audio-cpp-live-settle-delay` seconds without new words, or when you stop.
-`audio-cpp-live-inline` nil restores the separate `*audio-cpp-live*` buffer.
+When the selected model is configured with ="mode": "streaming"= and
+=audio-cpp-dictation-streaming= is on (the default), dictation uses the
+live endpoint. Provisional text appears at point with a 🎤 mark and is
+committed after =audio-cpp-live-settle-delay= seconds without new words,
+or when you stop. =audio-cpp-live-inline= nil restores the separate
+=*audio-cpp-live*= buffer.
 
 The current config's streaming model is:
 
-```elisp
+#+begin_src elisp
 (setq audio-cpp-model "nemotron-3.5-asr-0.6b"
       audio-cpp-language "en-US")
-```
+#+end_src
 
 Offline models still record first and transcribe when you stop.
 
-### Voice commands
+** Voice commands
 
-Tap `F8`, say a command, and tap it again.  Commands combine a verb and a
+Tap =F8=, say a command, and tap it again. Commands combine a verb and a
 target:
 
-| Kind | Say |
-|---|---|
-| Edit | select, delete, cut, copy, capitalize, uppercase, lowercase, title case + TARGET |
-| Targets | that · this sentence · last two words · next line · everything · WORDS · A through B · WORDS in TARGET |
-| Format | format bold, italic, underline, code, verbatim, strike through, plain + TARGET |
-| Replace | replace A with B · replace A with B in TARGET · replace A with B everywhere |
-| Move | go before WORDS · go after WORDS · go to end of line · go to top · go to line N · go to heading NAME · go back |
-| Structure | new heading · new subheading · new item · new sub item · new checkbox [TEXT] |
-| Emacs | save · undo · redo · search · switch to buffer NAME · other window · scroll down · close buffer · comment that · run command NAME |
-| Org | mark done · toggle todo · schedule for tomorrow · open agenda |
+| Kind      | Say                                                                                                                               |
+|-----------+-----------------------------------------------------------------------------------------------------------------------------------|
+| Edit      | select, delete, cut, copy, capitalize, uppercase, lowercase, title case + TARGET                                                  |
+| Targets   | that · this sentence · last two words · next line · everything · WORDS · A through B · WORDS in TARGET                            |
+| Format    | format bold, italic, underline, code, verbatim, strike through, plain + TARGET                                                    |
+| Replace   | replace A with B · replace A with B in TARGET · replace A with B everywhere                                                       |
+| Move      | go before WORDS · go after WORDS · go to end of line · go to top · go to line N · go to heading NAME · go back                    |
+| Structure | new heading · new subheading · new item · new sub item · new checkbox [TEXT]                                                      |
+| Emacs     | save · undo · redo · search · switch to buffer NAME · other window · scroll down · close buffer · comment that · run command NAME |
+| Org       | mark done · toggle todo · schedule for tomorrow · open agenda                                                                     |
 
-Commands can be chained with "and then": "select last sentence and then format
-bold".  End with "cancel" or "never mind" to run nothing.  "what can I say"
-lists the commands, including your own.  For safety, "run command NAME"
-prompts for confirmation unless the command is in `audio-cpp-safe-commands` or
-`audio-cpp-confirm-run-command` is set to nil.
+Commands can be chained with "and then": "select last sentence and then
+format bold". End with "cancel" or "never mind" to run nothing. "what
+can I say" lists the commands, including your own. For safety, "run
+command NAME" prompts for confirmation unless the command is in
+=audio-cpp-safe-commands= or =audio-cpp-confirm-run-command= is set to
+nil.
 
-### Commands while dictating
+** Commands while dictating
 
-While dictating, pause, say "okay" and a command, pause again, and carry on:
+While dictating, pause, say "okay" and a command, pause again, and carry
+on:
 
-> …and that's the plan. *(pause)* Okay, select last sentence and then format
-> bold. *(pause)* Next, the budget…
+#+begin_quote
+...and that's the plan. /(pause)/ Okay, select last sentence and then
+format bold. /(pause)/ Next, the budget...
+#+end_quote
 
-The wake words are `audio-cpp-wake-words`; the chain words and cancel words are
-`audio-cpp-chain-words` and `audio-cpp-cancel-words`.  Set
-`audio-cpp-wake-word-commands` to nil to make dictation keys only dictate.
-Dictation is processed in pauses when streaming, or when the recording ends
-otherwise.
+The wake words are =audio-cpp-wake-words=; the chain words and cancel
+words are =audio-cpp-chain-words= and =audio-cpp-cancel-words=. Set
+=audio-cpp-wake-word-commands= to nil to make dictation keys only
+dictate. Dictation is processed in pauses when streaming, or when the
+recording ends otherwise.
 
-### Corrections
+** Corrections
 
-Put point after a misheard word, or select it, and press `F9` (or
-`M-x audio-cpp-correct`).  The fix is applied and remembered in
-`audio-cpp-corrections-learned`; later transcriptions use it.  Add your own
-pairs with:
+Put point after a misheard word, or select it, and press =F9= (or
+=M-x audio-cpp-correct=). The fix is applied and remembered in
+=audio-cpp-corrections-learned=; later transcriptions use it. Add your
+own pairs with:
 
-```elisp
+#+begin_src elisp
 (setq audio-cpp-corrections
       '(("Maggot" . "Magit")
         ("in it yell" . "init.el")))
-```
+#+end_src
 
-`audio-cpp-corrections-commands` applies only to commands.
-`M-x audio-cpp-save-corrections` saves the learned list, or set
-`audio-cpp-corrections-autosave` to save after every correction.
+=audio-cpp-corrections-commands= applies only to commands.
+=M-x audio-cpp-save-corrections= saves the learned list, or set
+=audio-cpp-corrections-autosave= to save after every correction.
 
-### Commands of your own
+** Commands of your own
 
-`audio-cpp-extra-commands` holds `(PATTERN FUNCTION HELP)` triples, tried before
-the built-ins.  The regexp must match the whole command, ignoring case and
-punctuation; groups become arguments, or the function is called interactively
-when the pattern has no groups.
+=audio-cpp-extra-commands= holds =(PATTERN FUNCTION HELP)= triples,
+tried before the built-ins. The regexp must match the whole command,
+ignoring case and punctuation; groups become arguments, or the function
+is called interactively when the pattern has no groups.
 
-```elisp
+#+begin_src elisp
 (with-eval-after-load 'audio-cpp-commands
   (setq audio-cpp-extra-commands
         '(("toggle \\(?:the \\)?margins?" olivetti-mode
@@ -281,100 +293,104 @@ when the pattern has no groups.
 
 (defun my/find-note (name)
   (audio-cpp-with-input (audio-cpp-downcase-first-word name) #'find-file))
-```
+#+end_src
 
-Helpers include `audio-cpp-parse-number`, `audio-cpp-part-range`,
-`audio-cpp-with-input` and `audio-cpp-downcase-first-word`.
+Helpers include =audio-cpp-parse-number=, =audio-cpp-part-range=,
+=audio-cpp-with-input= and =audio-cpp-downcase-first-word=.
 
-### Microphone setup
+** Microphone setup
 
 The defaults are:
 
-| Platform | `audio-cpp-input-format` | `audio-cpp-input-device` |
-|---|---|---|
-| Linux | `pulse` (or `alsa`) | `default` |
-| macOS | `avfoundation` | `:0` |
-| Windows | `dshow` | not set |
+| Platform | =audio-cpp-input-format= | =audio-cpp-input-device= |
+|----------+--------------------------+--------------------------|
+| Linux    | =pulse= (or =alsa=)      | =default=                |
+| macOS    | =avfoundation=           | =:0=                     |
+| Windows  | =dshow=                  | not set                  |
 
-List devices with `ffmpeg -f avfoundation -list_devices true -i ""` on macOS
-or `ffmpeg -f dshow -list_devices true -i ""` on Windows, then set the device:
+List devices with =ffmpeg -f avfoundation -list_devices true -i ""= on
+macOS or =ffmpeg -f dshow -list_devices true -i ""= on Windows, then set
+the device:
 
-```elisp
+#+begin_src elisp
 (setq audio-cpp-input-device "audio=Microphone (USB Audio)")
-```
+#+end_src
 
-Recording is converted to 16 kHz mono WAV by default, which is what many ASR
-models expect. Change `audio-cpp-sample-rate` and `audio-cpp-channels` if your
-model documents different requirements. `audio-cpp-recording-timeout` (default
-300 seconds) stops recording automatically; set it to nil for manual control.
+Recording is converted to 16 kHz mono WAV by default, which is what many
+ASR models expect. Change =audio-cpp-sample-rate= and
+=audio-cpp-channels= if your model documents different requirements.
+=audio-cpp-recording-timeout= (default 300 seconds) stops recording
+automatically; set it to nil for manual control.
 
-## Local server management
+* Local server management
 
 Instead of starting the server in a terminal, let Emacs own it:
 
-```elisp
+#+begin_src elisp
 (setq audio-cpp-server-mode 'local
       audio-cpp-server-command
       "~/git-repos/audio.cpp/build/linux-hip-release/bin/audiocpp_server"
       audio-cpp-server-config
       "~/git-repos/audio.cpp/server.json")
-```
+#+end_src
 
-Add extra server flags with `audio-cpp-server-args`, for example
-`'("--log" "--log-file" "server.log")`.
+Add extra server flags with =audio-cpp-server-args=, for example
+='("--log" "--log-file" "server.log")=.
 
-The first transcription starts the server, waits for `/health`, and keeps it
-running. `--config`, `--host` and `--port` are added automatically from
-`audio-cpp-server-config` and `audio-cpp-baseurl`; the host and port are taken
-from the base URL. On this checkout the host and port already match the
-server config (`127.0.0.1:8080`).
+The first transcription starts the server, waits for =/health=, and
+keeps it running. =--config=, =--host= and =--port= are added
+automatically from =audio-cpp-server-config= and =audio-cpp-baseurl=;
+the host and port are taken from the base URL. On this checkout the host
+and port already match the server config (=127.0.0.1:8080=).
 
-- `M-x audio-cpp-server-start` starts it explicitly.
-- `M-x audio-cpp-server-stop` stops a server Emacs started.
-- `audio-cpp-server-startup-timeout` (default 30 seconds) bounds the wait.
-- Server stdout/stderr go to `*audio-cpp-server*` and
-  `*audio-cpp-server-errors*`.
+- =M-x audio-cpp-server-start= starts it explicitly.
+- =M-x audio-cpp-server-stop= stops a server Emacs started.
+- =audio-cpp-server-startup-timeout= (default 30 seconds) bounds the
+  wait.
+- Server stdout/stderr go to =*audio-cpp-server*= and
+  =*audio-cpp-server-errors*=.
 
-If a server is already reachable at `audio-cpp-baseurl`, Emacs uses it instead
-of starting another one. The server is stopped on Emacs exit only if this
-package started it.
+If a server is already reachable at =audio-cpp-baseurl=, Emacs uses it
+instead of starting another one. The server is stopped on Emacs exit
+only if this package started it.
 
-## Remote servers and OpenAI-compatible APIs
+* Remote servers and OpenAI-compatible APIs
 
-For a remote audio.cpp server, use `audio-cpp-server-mode 'remote` and point
-`audio-cpp-baseurl` at it:
+For a remote audio.cpp server, use =audio-cpp-server-mode 'remote= and
+point =audio-cpp-baseurl= at it:
 
-```elisp
+#+begin_src elisp
 (setq audio-cpp-server-mode 'remote
       audio-cpp-baseurl "http://192.168.1.20:8080")
-```
+#+end_src
 
-The request is a multipart upload, so the server does not need access to the
-client's files. Set `audio-cpp-api-key` if a reverse proxy in front of the
-server requires a bearer token.
+The request is a multipart upload, so the server does not need access to
+the client's files. Set =audio-cpp-api-key= if a reverse proxy in front
+of the server requires a bearer token.
 
-audio.cpp accepts the OpenAI Whisper multipart shape, so `openai` mode works
-too:
+audio.cpp accepts the OpenAI Whisper multipart shape, so =openai= mode
+works too:
 
-```elisp
+#+begin_src elisp
 (setq audio-cpp-server-mode 'openai
       audio-cpp-baseurl "https://api.openai.com/v1"
       audio-cpp-api-key (getenv "OPENAI_API_KEY")
       audio-cpp-model "whisper-1"
       audio-cpp-language "en")
-```
+#+end_src
 
-`openai` mode requires an API key. The details and live endpoints are
+=openai= mode requires an API key. The details and live endpoints are
 audio.cpp-specific and are rejected in that mode.
 
-## Details, timestamps and speakers
+* Details, timestamps and speakers
 
-Use `audio-cpp-run-details` / `audio-cpp-file-details`, or set
-`audio-cpp-details` to non-nil for all requests. The text is still inserted at
-point; the extra fields are stored in `audio-cpp--last-result` and shown with
-`M-x audio-cpp-show-last-result`:
+Use =audio-cpp-run-details= / =audio-cpp-file-details=, or set
+=audio-cpp-details= to non-nil for all requests. The text is still
+inserted at point; the extra fields are stored in
+=audio-cpp--last-result= and shown with
+=M-x audio-cpp-show-last-result=:
 
-```text
+#+begin_src text
 detailed transcript
 
 Language: en
@@ -386,170 +402,172 @@ Words:
 
 Speaker turns:
   speaker_0  0.00-1.00s (0.90)
-```
+#+end_src
 
-For a diarization model the endpoint can return speaker turns with no text.
-In that case the result buffer is shown automatically.
+For a diarization model the endpoint can return speaker turns with no
+text. In that case the result buffer is shown automatically.
 
-Sample offsets are divided by the response's `sample_rate`; no manual
+Sample offsets are divided by the response's =sample_rate=; no manual
 conversion is needed.
 
-## Streaming transcription
+* Streaming transcription
 
-Set `audio-cpp-stream` to non-nil when the model is configured with
-`"mode": "streaming"`:
+Set =audio-cpp-stream= to non-nil when the model is configured with
+="mode": "streaming"=:
 
-```elisp
+#+begin_src elisp
 (setq audio-cpp-model "nemotron-3.5-asr-0.6b"
       audio-cpp-language "en-US"
       audio-cpp-stream t)
-```
+#+end_src
 
-The package sends `stream=true` and parses the
-`transcript.text.delta` / `transcript.text.done` events. The complete text is
-inserted once at the end.  This is for an uploaded file; live words while you
-speak use `/live` as described below.  The details endpoint does not support
-`stream=true`, so the two options cannot be combined.
+The package sends =stream=true= and parses the =transcript.text.delta= /
+=transcript.text.done= events. The complete text is inserted once at the
+end. This is for an uploaded file; live words while you speak use
+=/live= as described below. The details endpoint does not support
+=stream=true=, so the two options cannot be combined.
 
-## Live transcription
+* Live transcription
 
-`M-x audio-cpp-run-live` streams raw 16 kHz mono PCM from FFmpeg to
-`/v1/audio/transcriptions/live` while you speak.  With
-`audio-cpp-live-inline` (the default), provisional words appear at point and
-settle after `audio-cpp-live-settle-delay`; with it nil, they appear in
-`*audio-cpp-live*`.  Call `audio-cpp-run-live` again (or `audio-cpp-run`) to
-stop.  The final transcript is inserted at point.  The model must be configured
-with `"mode": "streaming"` on the server.
+=M-x audio-cpp-run-live= streams raw 16 kHz mono PCM from FFmpeg to
+=/v1/audio/transcriptions/live= while you speak. With
+=audio-cpp-live-inline= (the default), provisional words appear at point
+and settle after =audio-cpp-live-settle-delay=; with it nil, they appear
+in =*audio-cpp-live*=. Call =audio-cpp-run-live= again (or
+=audio-cpp-run=) to stop. The final transcript is inserted at point. The
+model must be configured with ="mode": "streaming"= on the server.
 
-```elisp
+#+begin_src elisp
 (setq audio-cpp-model "nemotron-3.5-asr-0.6b"
       audio-cpp-language "en-US"
       audio-cpp-live-buffer-name "*audio-cpp-live*"
       ;; Optional live-endpoint timeouts and limits:
       audio-cpp-live-query-params '(("idle_timeout_ms" . "60000")
                                    ("total_timeout_ms" . "900000")))
-```
+#+end_src
 
-The request uses chunked transfer encoding and needs a direct connection or a
-proxy that does not buffer request bodies. Live capture is implemented with
-FFmpeg and `curl` and is intended for lightweight dictation, not for
-continuous captioning; use the server's own clients for long-running or
-production capture.
+The request uses chunked transfer encoding and needs a direct connection
+or a proxy that does not buffer request bodies. Live capture is
+implemented with FFmpeg and =curl= and is intended for lightweight
+dictation, not for continuous captioning; use the server's own clients
+for long-running or production capture.
 
-For synthetic or file-backed live tests, `audio-cpp-ffmpeg-input-args` can
-hold extra input options such as `("-re")` to read at real time.
+For synthetic or file-backed live tests, =audio-cpp-ffmpeg-input-args=
+can hold extra input options such as =("-re")= to read at real time.
 
-## Text to speech
+* Text to speech
 
-The current `~/git-repos/audio.cpp/server.json` config has no TTS model, so
-speech generation needs a TTS entry (for example Kokoro or PocketTTS) added to
-the server config and loaded. Once one is configured:
+The current =~/git-repos/audio.cpp/server.json= config has no TTS model,
+so speech generation needs a TTS entry (for example Kokoro or PocketTTS)
+added to the server config and loaded. Once one is configured:
 
-```elisp
+#+begin_src elisp
 (setq audio-cpp-tts-model "kokoro"
       audio-cpp-tts-voice "af_heart"
       audio-cpp-tts-player "ffplay")
-```
+#+end_src
 
-- `M-x audio-cpp-speak` speaks the active region, or prompts for text.
-- `M-x audio-cpp-speak-region` speaks the region.
-- `audio-cpp-tts-options` is an alist or plist of model-specific options,
-  encoded as the request's `options` object.
-- `audio-cpp-tts-keep-audio` keeps the generated WAV; otherwise it is deleted
-  after playback.
-- `audio-cpp-tts-model` falls back to `audio-cpp-model`.
+- =M-x audio-cpp-speak= speaks the active region, or prompts for text.
+- =M-x audio-cpp-speak-region= speaks the region.
+- =audio-cpp-tts-options= is an alist or plist of model-specific
+  options, encoded as the request's =options= object.
+- =audio-cpp-tts-keep-audio= keeps the generated WAV; otherwise it is
+  deleted after playback.
+- =audio-cpp-tts-model= falls back to =audio-cpp-model=.
 
-For a voice-cloning TTS entry, configure `default_voice_preset` or
-`voice_presets` on the server, then set `audio-cpp-tts-voice` to the preset
-name. See the audio.cpp server guide for `voice_dir`, preset names and
-model-native voice IDs.
+For a voice-cloning TTS entry, configure =default_voice_preset= or
+=voice_presets= on the server, then set =audio-cpp-tts-voice= to the
+preset name. See the audio.cpp server guide for =voice_dir=, preset
+names and model-native voice IDs.
 
-`audio-cpp-tts-response-format` is nil by default, which gives a WAV. The
-package does not decode the base64 `"json"` response format.
+=audio-cpp-tts-response-format= is nil by default, which gives a WAV.
+The package does not decode the base64 ="json"= response format.
 
-## Hooks and result handling
+* Hooks and result handling
 
-```elisp
+#+begin_src elisp
 (setq audio-cpp-before-transcription-hook
       '(audio-cpp--check-buffer-read-only-p my-before-hook)
       audio-cpp-after-transcription-hook
       '(my-clean-up-transcript)
       audio-cpp-after-insert-hook
       '(my-insert-hook))
-```
+#+end_src
 
-- `audio-cpp-before-transcription-hook` runs before recording.
-- `audio-cpp-after-transcription-hook` runs in a temporary buffer containing
-  the text, with point at the beginning for each function. Functions can edit
-  the buffer and the result is inserted; emptying the buffer discards the
-  transcript.
-- `audio-cpp-after-insert-hook` runs in the buffer that received the text.
-- `audio-cpp-return-cursor` selects `start`, `end` or nil.
-- `audio-cpp-transcription-buffer-name-function` names the separate buffer
-  used when insertion is disabled.
+- =audio-cpp-before-transcription-hook= runs before recording.
+- =audio-cpp-after-transcription-hook= runs in a temporary buffer
+  containing the text, with point at the beginning for each function.
+  Functions can edit the buffer and the result is inserted; emptying the
+  buffer discards the transcript.
+- =audio-cpp-after-insert-hook= runs in the buffer that received the
+  text.
+- =audio-cpp-return-cursor= selects =start=, =end= or nil.
+- =audio-cpp-transcription-buffer-name-function= names the separate
+  buffer used when insertion is disabled.
 
-The last response is available in `audio-cpp--last-result`; the last error is
-in `audio-cpp--last-error`.
+The last response is available in =audio-cpp--last-result=; the last
+error is in =audio-cpp--last-error=.
 
-## Differences from whisper.el
+* Differences from whisper.el
 
-| whisper.el | audio-cpp.el |
-|---|---|
-| `whisper-model` (GGML model name) | `audio-cpp-model` (server config `id`) |
-| `whisper-server-mode` (`local`/`remote`/`openai`) | same idea, plus managed server lifecycle |
-| `whisper-language` | `audio-cpp-language` (`"auto"` omits the field) |
-| `whisper-quantize` | not applicable; quantization is chosen by the server config |
-| `whisper-install-directory`, model download | not applicable; audio.cpp owns models |
-| whisper.cpp progress on stderr | mode-line recording/transcribing indicator only |
-| text-only output | details, streaming/provisional text, voice commands, corrections and TTS |
-| `whisper.el` + `whisper-languages.el` | `audio-cpp.el` + `audio-cpp-languages.el` |
+| whisper.el                                        | audio-cpp.el                                                             |
+|---------------------------------------------------+--------------------------------------------------------------------------|
+| =whisper-model= (GGML model name)                 | =audio-cpp-model= (server config =id=)                                   |
+| =whisper-server-mode= (=local=/=remote=/=openai=) | same idea, plus managed server lifecycle                                 |
+| =whisper-language=                                | =audio-cpp-language= (="auto"= omits the field)                          |
+| =whisper-quantize=                                | not applicable; quantization is chosen by the server config              |
+| =whisper-install-directory=, model download       | not applicable; audio.cpp owns models                                    |
+| whisper.cpp progress on stderr                    | mode-line recording/transcribing indicator only                          |
+| text-only output                                  | details, streaming/provisional text, voice commands, corrections and TTS |
+| =whisper.el= + =whisper-languages.el=             | =audio-cpp.el= + =audio-cpp-languages.el=                                |
 
-The recording, insertion, vterm/ghostel/exwm handling and hook semantics are
-ported from whisper.el.
+The recording, insertion, vterm/ghostel/exwm handling and hook semantics
+are ported from whisper.el.
 
-## Troubleshooting
+* Troubleshooting
 
-| Symptom | Check |
-|---|---|
-| `Set audio-cpp-model ...` | Set it to the `id` in the server config, or run `M-x audio-cpp-select-model`. |
-| HTTP 500/400 with `unknown model id: /path/model.gguf` | `audio-cpp-model` is a filesystem path. It is resolved through `/v1/models` automatically; if it cannot be matched, set the config `id` directly with `M-x audio-cpp-select-model`. |
-| HTTP 500/400 with `model not found` | The request's model id does not match any configured entry, or the id's task/mode does not support the route. |
-| HTTP 503 `server_busy` | Another request holds the model; raise `busy_timeout_ms` in the server config or wait. |
-| HTTP 503 `insufficient_memory` | The server's free-memory guard rejected the load; use a smaller model or free memory. |
-| Empty transcript | Check the recording device, the model's expected sample rate/channels, and `server.log`. |
-| MP3/FLAC upload rejected | audio.cpp accepts WAV by default; the optional audio-decode frontend adds MP3/FLAC. The package converts media files with FFmpeg to WAV first, so this mainly affects other clients. |
-| Streaming fails | The model must be configured with `"mode": "streaming"`; use its id, not the offline entry. |
-| Live request hangs | Use a direct connection (or a proxy with request buffering disabled); the endpoint is full-duplex. |
-| `curl` not found | Install curl or set `audio-cpp-curl-program`. |
-| `ffmpeg` not found | Install FFmpeg or set `audio-cpp-ffmpeg-program`. |
-| Server exits during startup | Read `*audio-cpp-server-errors*` and `server.log`; check the config paths and backend. |
+| Symptom                                                | Check                                                                                                                                                                                |
+|--------------------------------------------------------+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| =Set audio-cpp-model ...=                              | Set it to the =id= in the server config, or run =M-x audio-cpp-select-model=.                                                                                                        |
+| HTTP 500/400 with =unknown model id: /path/model.gguf= | =audio-cpp-model= is a filesystem path. It is resolved through =/v1/models= automatically; if it cannot be matched, set the config =id= directly with =M-x audio-cpp-select-model=.  |
+| HTTP 500/400 with =model not found=                    | The request's model id does not match any configured entry, or the id's task/mode does not support the route.                                                                        |
+| HTTP 503 =server_busy=                                 | Another request holds the model; raise =busy_timeout_ms= in the server config or wait.                                                                                               |
+| HTTP 503 =insufficient_memory=                         | The server's free-memory guard rejected the load; use a smaller model or free memory.                                                                                                |
+| Empty transcript                                       | Check the recording device, the model's expected sample rate/channels, and =server.log=.                                                                                             |
+| MP3/FLAC upload rejected                               | audio.cpp accepts WAV by default; the optional audio-decode frontend adds MP3/FLAC. The package converts media files with FFmpeg to WAV first, so this mainly affects other clients. |
+| Streaming fails                                        | The model must be configured with ="mode": "streaming"=; use its id, not the offline entry.                                                                                          |
+| Live request hangs                                     | Use a direct connection (or a proxy with request buffering disabled); the endpoint is full-duplex.                                                                                   |
+| =curl= not found                                       | Install curl or set =audio-cpp-curl-program=.                                                                                                                                        |
+| =ffmpeg= not found                                     | Install FFmpeg or set =audio-cpp-ffmpeg-program=.                                                                                                                                    |
+| Server exits during startup                            | Read =*audio-cpp-server-errors*= and =server.log=; check the config paths and backend.                                                                                               |
 
-Audio is uploaded to the configured server. Do not point `audio-cpp-baseurl`
-at an untrusted service, and keep the server bound to `127.0.0.1` unless you
-have added authentication and transport security.
+Audio is uploaded to the configured server. Do not point
+=audio-cpp-baseurl= at an untrusted service, and keep the server bound
+to =127.0.0.1= unless you have added authentication and transport
+security.
 
-## Development
+* Development
 
 Byte-compile and run the ERT tests:
 
-```sh
+#+begin_src sh
 make compile
 make test
-```
+#+end_src
 
 or directly:
 
-```sh
+#+begin_src sh
 emacs -Q --batch -L . -L test \
   -l test/audio-cpp-test.el -f ert-run-tests-batch-and-exit
-```
+#+end_src
 
 The tests are offline: they check request construction, response and SSE
-parsing, result formatting and insertion behaviour. An integration test can be
-run against any audio.cpp server by setting the same variables the package
-uses.
+parsing, result formatting and insertion behaviour. An integration test
+can be run against any audio.cpp server by setting the same variables
+the package uses.
 
-## License
+* License
 
 GPL-3.0-or-later. Portions copyright Imran Khan (from whisper.el) and
 thndrbrrr (from Earwig).
