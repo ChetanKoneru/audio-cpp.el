@@ -206,8 +206,11 @@ transcribed."
   "FFmpeg input device used for microphone recording.
 
 On Linux the PulseAudio/PipeWire device is usually \"default\".  On
-macOS an AVFoundation device index such as \":0\" is used.  On Windows
-set a DirectShow name such as \"audio=Microphone (USB Audio)\"."
+macOS use an AVFoundation index such as \":0\" or, more robustly, a
+name such as \":MacBook Pro Microphone\" (index 0 is often a virtual
+device such as Zoom's).  On Windows set a DirectShow name such as
+\"audio=Microphone (USB Audio)\".  `audio-cpp-select-input-device'
+lists the devices and sets this."
   :type '(choice (const :tag "Not set" nil) string)
   :group 'audio-cpp)
 
@@ -383,6 +386,14 @@ buffer instead and this separate buffer is only kept updated."
   :type 'boolean
   :group 'audio-cpp)
 
+(defcustom audio-cpp-terminal-newline-policy 'space
+  "How to handle line breaks in text sent to terminal emulators.
+The default `space' prevents a multi-line transcript from submitting
+multiple shell commands.  Set this to `keep' to preserve line breaks."
+  :type '(choice (const :tag "Replace line breaks with spaces" space)
+                 (const :tag "Keep line breaks" keep))
+  :group 'audio-cpp)
+
 (defcustom audio-cpp-live-inline t
   "Whether live transcription appears in the target buffer while speaking.
 Provisional words are shown as an overlay and committed at pauses,
@@ -508,6 +519,10 @@ when you know the server supports the value you need."
 (defvar audio-cpp--live-inline-inserted nil)
 (defvar audio-cpp--live-commit-start nil
   "Marker at the start of uncommitted/replaceable live dictation.")
+(defvar audio-cpp--live-command-boundary nil
+  "Buffer marker immediately after the most recently committed live command.")
+(defvar audio-cpp--live-command-offset 0
+  "Raw transcript offset immediately after the most recently committed command.")
 (defvar audio-cpp--session-temp-file nil
   "Path to the active session's WAV file.")
 (defvar audio-cpp--session-temp-owned nil
@@ -612,28 +627,39 @@ ROUTE is relative to `/v1/audio', for example \"transcriptions\" or
        (_ (concat "\\" match))))
    value t t))
 
-(defun audio-cpp--cleanup-auth-config ()
-  "Delete `audio-cpp--auth-config-file' if it exists."
-  (when (and (stringp audio-cpp--auth-config-file)
-             (file-exists-p audio-cpp--auth-config-file))
-    (ignore-errors (delete-file audio-cpp--auth-config-file)))
-  (setq audio-cpp--auth-config-file nil))
+(defun audio-cpp--cleanup-auth-config (&optional file)
+  "Delete auth config FILE if it exists.
+When FILE is nil, delete the compatibility file in
+`audio-cpp--auth-config-file'.  Request cleanup passes its own FILE so it
+does not remove another request's credentials."
+  (let ((file (or file audio-cpp--auth-config-file)))
+    (when (and (stringp file) (file-exists-p file))
+      (ignore-errors (delete-file file)))
+    (when (equal file audio-cpp--auth-config-file)
+      (setq audio-cpp--auth-config-file nil))))
 
-(defun audio-cpp--auth-headers ()
+(defun audio-cpp--auth-headers (&optional request)
   "Return curl arguments for the configured API key.
 Writes the bearer token to a mode-0600 curl config file so the key is
-not exposed in process command-line arguments."
+not exposed in process command-line arguments.  When REQUEST is non-nil,
+leave ownership of the file to that request instead of the compatibility
+`audio-cpp--auth-config-file' variable."
   (when (and (stringp audio-cpp-api-key)
              (not (string-empty-p audio-cpp-api-key)))
-    (audio-cpp--cleanup-auth-config)
     (let ((file (with-file-modes #o600
                   (make-temp-file "audio-cpp-curl-" nil ".conf"))))
-      (with-temp-file file
-        (insert (format "header = \"Authorization: Bearer %s\"\n"
-                        (audio-cpp--escape-curl-config-value
-                         audio-cpp-api-key))))
-      (setq audio-cpp--auth-config-file file)
-      (list "--config" file))))
+      (condition-case err
+          (progn
+            (with-temp-file file
+              (insert (format "header = \"Authorization: Bearer %s\"\n"
+                              (audio-cpp--escape-curl-config-value
+                               audio-cpp-api-key))))
+            (unless request
+              (setq audio-cpp--auth-config-file file))
+            (list "--config" file))
+        (error
+         (ignore-errors (delete-file file))
+         (signal (car err) (cdr err)))))))
 
 (defun audio-cpp--prepare-temp-file ()
   "Return a safe WAV file path for the current recording session."
@@ -1225,57 +1251,63 @@ audio.cpp."
   (when audio-cpp-insert-text-at-point
     (with-current-buffer audio-cpp--point-buffer
       (setq audio-cpp--marker (point-marker))))
-  (let ((temp-file (audio-cpp--prepare-temp-file)))
-    (if audio-cpp--input-file
-        (message "audio-cpp: preparing media file")
-      (message "audio-cpp: recording audio")
-      (audio-cpp--setup-mode-line :show 'recording))
-    (if (and audio-cpp--input-file
-             (string= (expand-file-name audio-cpp--input-file)
-                      (expand-file-name temp-file)))
-        (audio-cpp--transcribe-audio)
-      (let ((errors (get-buffer-create audio-cpp--ffmpeg-log-buffer-name)))
-        (with-current-buffer errors (erase-buffer))
-        (setq audio-cpp--recording-process
-              (make-process
-               :name "audio-cpp-record"
-               :command (audio-cpp--record-command temp-file)
-               :connection-type 'pipe
-               :buffer nil
-               :stderr errors
-               :coding 'binary
-               :noquery t
-               :sentinel
-               (lambda (_process event)
-                 (audio-cpp--setup-mode-line :hide 'recording)
-                 (audio-cpp--hide-recording-overlay)
-                 (cond
-                  ((or (string= event "finished\n")
-                       (string= event "terminated\n")
-                       ;; FFmpeg exits with 255 when its input is terminated.
-                       (string= event "exited abnormally with code 255\n"))
-                   (when (file-exists-p temp-file)
-                     (ignore-errors
-                       (set-file-modes temp-file #o600 'nofollow)))
-                   (condition-case err
-                       (audio-cpp--transcribe-audio)
-                     (error
-                      (audio-cpp--report-failure "%s" (error-message-string err))
-                      (audio-cpp--cleanup-transcription))))
-                  ((string-match-p "exited abnormally with code [0-9]+\n" event)
-                   (if audio-cpp--input-file
-                       (audio-cpp--report-failure
-                        "%s" (audio-cpp--ffmpeg-error-message
-                              "FFmpeg could not convert the media file"))
-                     (audio-cpp--report-failure
-                      "%s" (audio-cpp--ffmpeg-error-message
-                            "FFmpeg could not record audio")))
-                   (audio-cpp--cleanup-transcription))
-                  ((string-match-p "\\(?:killed\\|interrupt\\)" event)
-                   (audio-cpp--cleanup-transcription)
-                   (message "audio-cpp: recording cancelled"))))))
-        (unless audio-cpp--input-file
-          (audio-cpp--show-recording-overlay))))))
+  (condition-case err
+      (let ((temp-file (audio-cpp--prepare-temp-file)))
+        (if audio-cpp--input-file
+            (message "audio-cpp: preparing media file")
+          (message "audio-cpp: recording audio")
+          (audio-cpp--setup-mode-line :show 'recording))
+        (if (and audio-cpp--input-file
+                 (string= (expand-file-name audio-cpp--input-file)
+                          (expand-file-name temp-file)))
+            (audio-cpp--transcribe-audio)
+          (let ((errors (get-buffer-create audio-cpp--ffmpeg-log-buffer-name)))
+            (with-current-buffer errors (erase-buffer))
+            (setq audio-cpp--recording-process
+                  (make-process
+                   :name "audio-cpp-record"
+                   :command (audio-cpp--record-command temp-file)
+                   :connection-type 'pipe
+                   :buffer nil
+                   :stderr errors
+                   :coding 'binary
+                   :noquery t
+                   :sentinel
+                   (lambda (_process event)
+                     (audio-cpp--setup-mode-line :hide 'recording)
+                     (audio-cpp--hide-recording-overlay)
+                     (cond
+                      ((or (string= event "finished\n")
+                           (string= event "terminated\n")
+                           ;; FFmpeg exits with 255 when its input is terminated.
+                           (string= event "exited abnormally with code 255\n"))
+                       (when (file-exists-p temp-file)
+                         (ignore-errors
+                           (set-file-modes temp-file #o600 'nofollow)))
+                       (condition-case err
+                           (audio-cpp--transcribe-audio)
+                         (error
+                          (audio-cpp--report-failure
+                           "%s" (error-message-string err))
+                          (audio-cpp--cleanup-transcription))))
+                      ((string-match-p "exited abnormally with code [0-9]+\n"
+                                       event)
+                       (if audio-cpp--input-file
+                           (audio-cpp--report-failure
+                            "%s" (audio-cpp--ffmpeg-error-message
+                                  "FFmpeg could not convert the media file"))
+                         (audio-cpp--report-failure
+                          "%s" (audio-cpp--ffmpeg-error-message
+                                "FFmpeg could not record audio")))
+                       (audio-cpp--cleanup-transcription))
+                      ((string-match-p "\\(?:killed\\|interrupt\\)" event)
+                       (audio-cpp--cleanup-transcription)
+                       (message "audio-cpp: recording cancelled"))))))
+            (unless audio-cpp--input-file
+              (audio-cpp--show-recording-overlay)))))
+    (error
+     (audio-cpp--cleanup-transcription)
+     (signal (car err) (cdr err)))))
 
 (defun audio-cpp--transcription-fields (file &optional stream)
   "Return multipart fields for transcribing FILE.
@@ -1292,34 +1324,41 @@ When STREAM is non-nil add `stream=true'."
    (when stream
      (list (cons "stream" "true")))))
 
-(defun audio-cpp--transcription-command (file &optional details stream)
+(defun audio-cpp--transcription-command
+    (file &optional details stream request)
   "Return the curl command that transcribes FILE.
 
 Use the detailed endpoint when DETAILS is non-nil and request SSE
-output when STREAM is non-nil."
-  (let ((url (audio-cpp--api-url (if details
-                                    "transcriptions/details"
-                                  "transcriptions")))
-        (fields (audio-cpp--transcription-fields file stream)))
+output when STREAM is non-nil.  REQUEST marks auth files as request-owned."
+  (let* ((url (audio-cpp--api-url (if details
+                                     "transcriptions/details"
+                                   "transcriptions")))
+         ;; Resolve model paths before creating any request auth resource;
+         ;; discovery can itself make an authenticated request.
+         (fields (audio-cpp--transcription-fields file stream))
+         (form-args
+          (cl-mapcan
+           (lambda (field)
+             (let ((name (car field))
+                   (value (cdr field)))
+               (if (and (string= name "file")
+                        (string-prefix-p "@" value))
+                   (list "-F" (concat name "=" value))
+                 (list "--form-string" (concat name "=" value)))))
+           fields))
+         (auth-args (audio-cpp--auth-headers request)))
     (append
      (list audio-cpp-curl-program
            "--silent" "--show-error" "--fail-with-body")
      (when stream (list "--no-buffer"))
      (list "-X" "POST")
-     (audio-cpp--auth-headers)
-     (cl-mapcan
-      (lambda (field)
-        (let ((name (car field))
-              (value (cdr field)))
-          (if (and (string= name "file")
-                   (string-prefix-p "@" value))
-              (list "-F" (concat name "=" value))
-            (list "--form-string" (concat name "=" value)))))
-      fields)
+     auth-args
+     form-args
      (list url))))
 
-(defun audio-cpp--transcription-sentinel (_process event)
-  "Handle EVENT at the end of a transcription process."
+(defun audio-cpp--transcription-sentinel (_process event &optional auth-file)
+  "Handle EVENT at the end of a transcription process.
+AUTH-FILE is the curl config owned by this request."
   (unwind-protect
       (cond
        ((string= event "finished\n")
@@ -1331,7 +1370,7 @@ output when STREAM is non-nil."
         (audio-cpp--report-failure "%s" (audio-cpp--process-failure-message)))
        ((string-match-p "\\(?:killed\\|terminated\\|interrupt\\)" event)
         (message "audio-cpp: transcription cancelled")))
-    (audio-cpp--cleanup-transcription)))
+    (audio-cpp--cleanup-transcription auth-file)))
 
 (defun audio-cpp--finish-transcription ()
   "Parse the server response and deliver it."
@@ -1354,29 +1393,43 @@ output when STREAM is non-nil."
   (message "audio-cpp: transcribing%s"
            (if audio-cpp--stream-request " (streaming)" ""))
   (audio-cpp--setup-mode-line :show 'transcribing)
-  (let ((stdout (get-buffer-create audio-cpp--stdout-buffer-name))
-        (stderr (get-buffer-create audio-cpp--stderr-buffer-name)))
+  (let* ((stdout (get-buffer-create audio-cpp--stdout-buffer-name))
+         (stderr (get-buffer-create audio-cpp--stderr-buffer-name)))
     (with-current-buffer stdout (erase-buffer))
     (with-current-buffer stderr (erase-buffer))
-    (setq audio-cpp--transcribing-process
-          (make-process
-           :name "audio-cpp-transcription"
-           :command (audio-cpp--transcription-command
-                     (audio-cpp--active-temp-file)
-                     audio-cpp--details-request
-                     audio-cpp--stream-request)
-           :connection-type 'pipe
-           :buffer stdout
-           :stderr stderr
-           :coding 'utf-8
-           :noquery t
-           :sentinel #'audio-cpp--transcription-sentinel))))
+    (let* ((command
+            (audio-cpp--transcription-command
+             (audio-cpp--active-temp-file)
+             audio-cpp--details-request
+             audio-cpp--stream-request t))
+           (auth-file (cadr (member "--config" command))))
+      (condition-case err
+          (setq audio-cpp--transcribing-process
+                (make-process
+                 :name "audio-cpp-transcription"
+                 :command command
+                 :connection-type 'pipe
+                 :buffer stdout
+                 :stderr stderr
+                 :coding 'utf-8
+                 :noquery t
+                 :sentinel
+                 (lambda (process event)
+                   (audio-cpp--transcription-sentinel
+                    process event auth-file))))
+        (error
+         (audio-cpp--cleanup-transcription auth-file)
+         (signal (car err) (cdr err)))))))
 
 ;;; Delivering results
 
 (defun audio-cpp--sanitize-terminal-text (text)
-  "Strip terminal control characters from TEXT."
-  (replace-regexp-in-string "[\000-\010\013-\037\177-\237]" "" (or text "")))
+  "Strip terminal control characters from TEXT and handle its line breaks."
+  (let* ((text (replace-regexp-in-string "\r\n?" "\n" (or text "")))
+         (text (if (eq audio-cpp-terminal-newline-policy 'space)
+                   (subst-char-in-string ?\n ?\s text)
+                 text)))
+    (replace-regexp-in-string "[\000-\010\013-\037\177-\237]" "" text)))
 
 (defun audio-cpp--insert-text (text)
   "Insert TEXT according to the current major mode."
@@ -1525,15 +1578,18 @@ Handle spoken commands, corrections, structure and cursor placement."
      (t
       (audio-cpp--report-failure "Server returned an empty transcript")))))
 
-(defun audio-cpp--cleanup-transcription ()
-  "Clean up after transcription finishes or is cancelled."
+(defun audio-cpp--cleanup-transcription (&optional auth-file)
+  "Clean up after transcription finishes or is cancelled.
+Delete only this request's AUTH-FILE, when supplied."
   (audio-cpp--hide-recording-overlay)
-  (audio-cpp--cleanup-auth-config)
+  (when auth-file
+    (audio-cpp--cleanup-auth-config auth-file))
   (when (and audio-cpp--session-temp-owned
              (stringp audio-cpp--session-temp-file)
              (file-exists-p audio-cpp--session-temp-file))
     (ignore-errors (delete-file audio-cpp--session-temp-file)))
-  (set-marker audio-cpp--marker nil)
+  (when (markerp audio-cpp--marker)
+    (set-marker audio-cpp--marker nil))
   (setq audio-cpp--point-buffer nil
         audio-cpp--input-file nil
         audio-cpp--session-temp-file nil
@@ -1753,16 +1809,19 @@ With prefix ARG, read a media file containing the command instead."
                                  (url-hexify-string (cdr pair))))
                        params "&"))))
 
-(defun audio-cpp--live-command ()
-  "Return the curl command for live transcription."
-  (append
-   (list audio-cpp-curl-program
-         "--silent" "--show-error" "--fail-with-body" "--no-buffer"
-         "-X" "POST"
-         "-H" "Expect:"
-         "-T" "-")
-   (audio-cpp--auth-headers)
-   (list (audio-cpp--live-url))))
+(defun audio-cpp--live-command (&optional request)
+  "Return the curl command for live transcription.
+REQUEST marks auth files as request-owned."
+  (let* ((url (audio-cpp--live-url))
+         (auth-args (audio-cpp--auth-headers request)))
+    (append
+     (list audio-cpp-curl-program
+           "--silent" "--show-error" "--fail-with-body" "--no-buffer"
+           "-X" "POST"
+           "-H" "Expect:"
+           "-T" "-")
+     auth-args
+     (list url))))
 
 (defun audio-cpp--live-ffmpeg-command ()
   "Return the FFmpeg command that streams raw PCM to stdout."
@@ -1838,7 +1897,8 @@ With prefix ARG, read a media file containing the command instead."
 
 (defun audio-cpp--live-commit-provisional ()
   "Commit provisional live text into the target buffer."
-  (let ((text audio-cpp--live-provisional))
+  (let ((text audio-cpp--live-provisional)
+        command-p)
     (when (and (not (string-empty-p text))
                audio-cpp-insert-text-at-point
                (markerp audio-cpp--marker)
@@ -1850,14 +1910,23 @@ With prefix ARG, read a media file containing the command instead."
           (setq audio-cpp--live-commit-start (copy-marker (point))))
         (let ((pieces (audio-cpp--split-wake
                        (audio-cpp-apply-corrections text))))
+          (setq command-p
+                (cl-some (lambda (piece) (eq (car piece) 'command)) pieces))
           (audio-cpp-insert-dictation text)
-          (when (cl-some (lambda (piece) (eq (car piece) 'command)) pieces)
+          (when command-p
             (setq audio-cpp--live-commit-start nil)))
         (set-marker audio-cpp--marker (point))
         (setq audio-cpp--live-inline-inserted t)))
     (when (not (string-empty-p text))
       (setq audio-cpp--live-raw-committed
             (concat audio-cpp--live-raw-committed text)))
+    (when command-p
+      (when (markerp audio-cpp--live-command-boundary)
+        (set-marker audio-cpp--live-command-boundary nil))
+      (setq audio-cpp--live-command-boundary
+            (copy-marker audio-cpp--marker)
+            audio-cpp--live-command-offset
+            (length audio-cpp--live-raw-committed)))
     (setq audio-cpp--live-provisional "")
     (audio-cpp--live-hide-provisional)
     (audio-cpp--live-show-provisional)))
@@ -1896,6 +1965,22 @@ This is used before a key pressed during streaming dictation."
     (cond
      ((string-prefix-p committed full)
       (setq audio-cpp--live-provisional (substring full (length committed)))
+      (audio-cpp--live-commit-provisional))
+     ((and (markerp audio-cpp--live-command-boundary)
+           (marker-buffer audio-cpp--live-command-boundary)
+           (markerp audio-cpp--marker)
+           (eq (marker-buffer audio-cpp--live-command-boundary)
+               (marker-buffer audio-cpp--marker))
+           (integerp audio-cpp--live-command-offset))
+      (with-current-buffer (marker-buffer audio-cpp--marker)
+        (let ((boundary (marker-position audio-cpp--live-command-boundary))
+              (end (marker-position audio-cpp--marker))
+              (offset (min audio-cpp--live-command-offset (length full))))
+          (when (and boundary end (<= boundary end))
+            (delete-region boundary end)
+            (set-marker audio-cpp--marker boundary)
+            (setq audio-cpp--live-raw-committed (substring full 0 offset)
+                  audio-cpp--live-provisional (substring full offset)))))
       (audio-cpp--live-commit-provisional))
      ((string-prefix-p full committed)
       (setq audio-cpp--live-provisional "")
@@ -1993,8 +2078,9 @@ This is used before a key pressed during streaming dictation."
     (dolist (line (butlast lines))
       (audio-cpp--live-handle-line line))))
 
-(defun audio-cpp--live-sentinel (_process event)
-  "Finish a live transcription when its curl process EVENT ends."
+(defun audio-cpp--live-sentinel (_process event &optional auth-file)
+  "Finish a live transcription when its curl process EVENT ends.
+AUTH-FILE is the curl config owned by this live request."
   (unwind-protect
       (cond
        ((string= event "finished\n")
@@ -2022,7 +2108,7 @@ This is used before a key pressed during streaming dictation."
         (message "audio-cpp: live transcription stopped"))
        ((string-match-p "exited abnormally with code" event)
         (audio-cpp--report-failure "%s" (audio-cpp--process-failure-message))))
-    (audio-cpp--cleanup-live)))
+    (audio-cpp--cleanup-live auth-file)))
 
 (defun audio-cpp--live-input-sentinel (_process event)
   "Send EOF to curl on a normal EVENT, or report failure."
@@ -2042,17 +2128,21 @@ This is used before a key pressed during streaming dictation."
      "%s" (audio-cpp--ffmpeg-error-message
            "FFmpeg stopped while streaming audio")))))
 
-(defun audio-cpp--cleanup-live ()
-  "Clean up live transcription processes and buffers."
+(defun audio-cpp--cleanup-live (&optional auth-file)
+  "Clean up live transcription processes and buffers.
+Delete only this request's AUTH-FILE, when supplied."
   (audio-cpp--live-hide-provisional)
   (audio-cpp--hide-recording-overlay)
-  (audio-cpp--cleanup-auth-config)
+  (when auth-file
+    (audio-cpp--cleanup-auth-config auth-file))
   (when (process-live-p audio-cpp--live-input-process)
     (ignore-errors (delete-process audio-cpp--live-input-process)))
   (when (process-live-p audio-cpp--live-process)
     (ignore-errors (delete-process audio-cpp--live-process)))
   (when (markerp audio-cpp--live-commit-start)
     (set-marker audio-cpp--live-commit-start nil))
+  (when (markerp audio-cpp--live-command-boundary)
+    (set-marker audio-cpp--live-command-boundary nil))
   (setq audio-cpp--live-process nil
         audio-cpp--live-input-process nil
         audio-cpp--live-pending ""
@@ -2064,10 +2154,13 @@ This is used before a key pressed during streaming dictation."
         audio-cpp--live-raw-committed ""
         audio-cpp--live-inline-inserted nil
         audio-cpp--live-commit-start nil
+        audio-cpp--live-command-boundary nil
+        audio-cpp--live-command-offset 0
         audio-cpp--command-request nil
         audio-cpp--input-file nil
         audio-cpp--point-buffer nil)
-  (set-marker audio-cpp--marker nil)
+  (when (markerp audio-cpp--marker)
+    (set-marker audio-cpp--marker nil))
   ;; Preserve diagnostics after a failure, matching
   ;; `audio-cpp--cleanup-transcription'.
   (unless audio-cpp--last-error
@@ -2118,6 +2211,8 @@ server, a second invocation offers to kill the hanging request."
   (audio-cpp--live-hide-provisional)
   (when (markerp audio-cpp--live-commit-start)
     (set-marker audio-cpp--live-commit-start nil))
+  (when (markerp audio-cpp--live-command-boundary)
+    (set-marker audio-cpp--live-command-boundary nil))
   (setq audio-cpp--point-buffer (current-buffer)
         audio-cpp--input-file nil
         audio-cpp--live-text ""
@@ -2129,22 +2224,31 @@ server, a second invocation offers to kill the hanging request."
         audio-cpp--live-raw-committed ""
         audio-cpp--live-inline-inserted nil
         audio-cpp--live-commit-start nil
+        audio-cpp--live-command-boundary nil
+        audio-cpp--live-command-offset 0
         audio-cpp--command-request nil
         audio-cpp--last-error nil)
   (run-hooks 'audio-cpp-before-transcription-hook)
   (when audio-cpp-insert-text-at-point
     (setq audio-cpp--marker (point-marker)))
-  (let ((curl-command (audio-cpp--live-command))
-        (ffmpeg-command (audio-cpp--live-ffmpeg-command))
-        (output (get-buffer-create audio-cpp--stdout-buffer-name))
-        (errors (get-buffer-create audio-cpp--stderr-buffer-name))
-        (ffmpeg-errors (get-buffer-create audio-cpp--ffmpeg-log-buffer-name))
-        (ffmpeg nil))
-    (with-current-buffer output (erase-buffer))
-    (with-current-buffer errors (erase-buffer))
-    (with-current-buffer ffmpeg-errors (erase-buffer))
+  (let ((request-auth-file nil))
     (condition-case err
-        (progn
+        (let* ((ffmpeg-command (audio-cpp--live-ffmpeg-command))
+               ;; The live URL resolves the model before auth allocation.
+               (curl-command (audio-cpp--live-command t))
+               (auth-file
+                (progn
+                  (setq request-auth-file
+                        (cadr (member "--config" curl-command)))
+                  request-auth-file))
+               (output (get-buffer-create audio-cpp--stdout-buffer-name))
+               (errors (get-buffer-create audio-cpp--stderr-buffer-name))
+               (ffmpeg-errors
+                (get-buffer-create audio-cpp--ffmpeg-log-buffer-name))
+               (ffmpeg nil))
+          (with-current-buffer output (erase-buffer))
+          (with-current-buffer errors (erase-buffer))
+          (with-current-buffer ffmpeg-errors (erase-buffer))
           (setq audio-cpp--live-process
                 (make-process
                  :name "audio-cpp-live"
@@ -2155,7 +2259,9 @@ server, a second invocation offers to kill the hanging request."
                  :coding '(utf-8 . binary)
                  :noquery t
                  :filter #'audio-cpp--live-filter
-                 :sentinel #'audio-cpp--live-sentinel))
+                 :sentinel
+                 (lambda (process event)
+                   (audio-cpp--live-sentinel process event auth-file))))
           (audio-cpp--live-display)
           (audio-cpp--setup-mode-line :show 'recording)
           (setq ffmpeg
@@ -2177,7 +2283,7 @@ server, a second invocation offers to kill the hanging request."
           (audio-cpp--show-recording-overlay)
           (message "audio-cpp: live transcription started; call `audio-cpp-run-live' again to stop"))
       (error
-       (audio-cpp--cleanup-live)
+       (audio-cpp--cleanup-live request-auth-file)
        (signal (car err) (cdr err))))))
 
 ;;;###autoload
@@ -2200,15 +2306,18 @@ server.  `audio-cpp-run-live' handles the stop when called again."
 
 (defun audio-cpp--fetch-model-entries ()
   "Return the model entry alists advertised by the server."
-  (let ((url (audio-cpp--v1-url "models")))
+  (let* ((url (audio-cpp--v1-url "models"))
+         (auth-args (audio-cpp--auth-headers t))
+         (auth-file (cadr auth-args)))
     (with-temp-buffer
       (let ((status
              (unwind-protect
                  (apply #'call-process audio-cpp-curl-program nil t nil
                         (append (list "--silent" "--fail" "--max-time" "10")
-                                (audio-cpp--auth-headers)
+                                auth-args
                                 (list url)))
-               (audio-cpp--cleanup-auth-config))))
+               (when auth-file
+                 (audio-cpp--cleanup-auth-config auth-file)))))
         (unless (eq status 0)
           (user-error "Could not fetch models from %s" url))
         (let* ((json (audio-cpp--parse-json (buffer-string)))
@@ -2259,6 +2368,93 @@ server.  `audio-cpp-run-live' handles the stop when called again."
               name))
     (message "audio-cpp-language is now %s" audio-cpp-language)))
 
+;;; Input device selection
+
+(defun audio-cpp--parse-avfoundation-devices (output)
+  "Return the AVFoundation audio device names listed in ffmpeg OUTPUT.
+
+OUTPUT is the stderr of `ffmpeg -f avfoundation -list_devices true -i
+\"\"'.  Only the entries after the \"audio devices:\" header are kept,
+in index order."
+  (let ((in-audio nil) names)
+    (dolist (line (split-string output "\n"))
+      (cond
+       ((string-match-p "AVFoundation video devices:" line)
+        (setq in-audio nil))
+       ((string-match-p "AVFoundation audio devices:" line)
+        (setq in-audio t))
+       ((and in-audio
+             (string-match "\\] \\[[0-9]+\\] \\(.+\\)$" line))
+        (push (string-trim (match-string 1 line)) names))))
+    (nreverse names)))
+
+(defun audio-cpp--parse-dshow-devices (output)
+  "Return the DirectShow audio device names listed in ffmpeg OUTPUT."
+  (let (names)
+    (dolist (line (split-string output "\n"))
+      (when (string-match "\"\\([^\"]+\\)\" (audio)" line)
+        (push (match-string 1 line) names)))
+    (nreverse names)))
+
+(defun audio-cpp--list-input-devices ()
+  "Return a list of (LABEL . DEVICE) for `audio-cpp-input-format'.
+
+DEVICE is the value to store in `audio-cpp-input-device'.  Devices are
+addressed by name rather than index, so the choice survives virtual
+devices (Zoom, Teams, ...) being added or removed."
+  (pcase audio-cpp-input-format
+    ((or "avfoundation" "dshow")
+     (unless (audio-cpp--server-executable-p audio-cpp-ffmpeg-program)
+       (user-error "Can't find `%s'; set `audio-cpp-ffmpeg-program'"
+                   audio-cpp-ffmpeg-program))
+     (let* ((avf (equal audio-cpp-input-format "avfoundation"))
+            (output (with-temp-buffer
+                      ;; ffmpeg exits non-zero after listing; that is expected.
+                      (call-process audio-cpp-ffmpeg-program nil t nil
+                                    "-hide_banner" "-f" audio-cpp-input-format
+                                    "-list_devices" "true" "-i"
+                                    (if avf "" "dummy"))
+                      (buffer-string)))
+            (names (if avf
+                       (audio-cpp--parse-avfoundation-devices output)
+                     (audio-cpp--parse-dshow-devices output))))
+       (mapcar (lambda (name)
+                 (cons name (if avf (concat ":" name) (concat "audio=" name))))
+               names)))
+    ("pulse"
+     (unless (executable-find "pactl")
+       (user-error "Can't find `pactl' to list PulseAudio/PipeWire sources"))
+     (cons '("default" . "default")
+           (delq nil
+                 (mapcar (lambda (line)
+                           (let ((fields (split-string line "\t")))
+                             (when (cadr fields)
+                               (cons (cadr fields) (cadr fields)))))
+                         (process-lines "pactl" "list" "short" "sources")))))
+    (_ (user-error "Listing devices is not supported for input format `%s'"
+                   audio-cpp-input-format))))
+
+;;;###autoload
+(defun audio-cpp-select-input-device (&optional device)
+  "Prompt for a microphone and set `audio-cpp-input-device'.
+
+Devices are listed with FFmpeg (AVFoundation on macOS, DirectShow on
+Windows) or `pactl' (PulseAudio/PipeWire).  The device is stored by
+name, for example \":MacBook Pro Microphone\" on macOS.  When called
+from Lisp, DEVICE is a device name as shown in the prompt."
+  (interactive)
+  (let* ((devices (audio-cpp--list-input-devices))
+         (label (or device
+                    (if devices
+                        (completing-read "Input device: " devices nil t)
+                      (user-error "No audio input devices found"))))
+         (entry (assoc label devices)))
+    (unless entry
+      (user-error "Unknown audio input device `%s'" label))
+    (setq audio-cpp-input-device (cdr entry))
+    (message "audio-cpp-input-device is now %s" audio-cpp-input-device)
+    audio-cpp-input-device))
+
 ;;; Text to speech
 
 (defun audio-cpp--json-options (options)
@@ -2286,19 +2482,22 @@ server.  `audio-cpp-run-live' handles the stop when called again."
                (not (string-empty-p audio-cpp-tts-response-format)))
       (list (cons "response_format" audio-cpp-tts-response-format))))))
 
-(defun audio-cpp--speech-command (json-file output-file)
+(defun audio-cpp--speech-command (json-file output-file &optional request)
   "Return the curl command that writes speech to OUTPUT-FILE.
 
-JSON-FILE contains the request body."
-  (append
-   (list audio-cpp-curl-program
-         "--silent" "--show-error" "--fail-with-body"
-         "-X" "POST"
-         "-H" "Content-Type: application/json")
-   (audio-cpp--auth-headers)
-   (list "--data-binary" (concat "@" json-file)
-         "-o" output-file
-         (audio-cpp--api-url "speech"))))
+JSON-FILE contains the request body.  REQUEST marks auth files as
+request-owned."
+  (let* ((url (audio-cpp--api-url "speech"))
+         (auth-args (audio-cpp--auth-headers request)))
+    (append
+     (list audio-cpp-curl-program
+           "--silent" "--show-error" "--fail-with-body"
+           "-X" "POST"
+           "-H" "Content-Type: application/json")
+     auth-args
+     (list "--data-binary" (concat "@" json-file)
+           "-o" output-file
+           url))))
 
 (defun audio-cpp--file-error-message (file)
   "Return a readable error from FILE, or the last process output."
@@ -2333,45 +2532,51 @@ JSON-FILE contains the request body."
       (audio-cpp--ensure-server))
     (let ((json-file (make-temp-file "audio-cpp-tts-" nil ".json"))
           (output-file (make-temp-file "audio-cpp-tts-" nil ".wav"))
-          (errors (get-buffer-create audio-cpp--stderr-buffer-name)))
+          (errors (get-buffer-create audio-cpp--stderr-buffer-name))
+          (auth-file nil))
       (message "audio-cpp: generating speech")
       (with-current-buffer errors (erase-buffer))
       (with-temp-file json-file
         (insert json))
       (condition-case err
-          (make-process
-           :name "audio-cpp-tts"
-           :command (audio-cpp--speech-command json-file output-file)
-           :connection-type 'pipe
-           :buffer nil
-           :stderr errors
-           :coding 'binary
-           :noquery t
-           :sentinel
-           (lambda (_process event)
-             (unwind-protect
-                 (cond
-                  ((string= event "finished\n")
-                   (if (and (file-exists-p output-file)
-                            (> (file-attribute-size
-                                (file-attributes output-file))
-                               0))
-                       (audio-cpp--play-file output-file)
+          (let* ((command (audio-cpp--speech-command
+                           json-file output-file t)))
+            (setq auth-file (cadr (member "--config" command)))
+            (make-process
+             :name "audio-cpp-tts"
+             :command command
+             :connection-type 'pipe
+             :buffer nil
+             :stderr errors
+             :coding 'binary
+             :noquery t
+             :sentinel
+             (lambda (_process event)
+               (unwind-protect
+                   (cond
+                    ((string= event "finished\n")
+                     (if (and (file-exists-p output-file)
+                              (> (file-attribute-size
+                                  (file-attributes output-file))
+                                 0))
+                         (audio-cpp--play-file output-file)
+                       (audio-cpp--report-failure
+                        "The speech request produced no audio")))
+                    ((string-match-p "exited abnormally with code" event)
                      (audio-cpp--report-failure
-                      "The speech request produced no audio")))
-                  ((string-match-p "exited abnormally with code" event)
-                   (audio-cpp--report-failure
-                    "%s" (audio-cpp--file-error-message output-file)))
-                  ((string-match-p "\\(?:killed\\|terminated\\)" event)
-                   (message "audio-cpp: speech request cancelled")))
-               (ignore-errors (delete-file json-file))
-               (audio-cpp--cleanup-auth-config)
-               (unless (string= event "finished\n")
-                 (ignore-errors (delete-file output-file))))))
+                      "%s" (audio-cpp--file-error-message output-file)))
+                    ((string-match-p "\\(?:killed\\|terminated\\)" event)
+                     (message "audio-cpp: speech request cancelled")))
+                 (ignore-errors (delete-file json-file))
+                 (when auth-file
+                   (audio-cpp--cleanup-auth-config auth-file))
+                 (unless (string= event "finished\n")
+                   (ignore-errors (delete-file output-file)))))))
         (error
          (ignore-errors (delete-file json-file))
          (ignore-errors (delete-file output-file))
-         (audio-cpp--cleanup-auth-config)
+         (when auth-file
+           (audio-cpp--cleanup-auth-config auth-file))
          (signal (car err) (cdr err)))))))
 
 (defun audio-cpp--play-file (file)

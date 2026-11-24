@@ -83,7 +83,8 @@ model entry in the server config, not the model family or the GGUF
 filename.
 
 This checkout was developed and validated against this audio.cpp build
-and configuration:
+and configuration (Linux, AMD GPU; for macOS see
+[[*macOS (Homebrew, Apple Silicon)]]):
 
 | Item          | Path / value                                                        |
 |---------------+---------------------------------------------------------------------|
@@ -141,6 +142,82 @@ If the server is already running, just check it:
 curl --fail-with-body http://127.0.0.1:8080/health
 curl --fail-with-body http://127.0.0.1:8080/v1/models
 #+end_src
+
+** macOS (Homebrew, Apple Silicon)
+
+The Homebrew build installs =audiocpp_server= at
+=/opt/homebrew/bin/audiocpp_server= and is built with only the =cpu=
+and =metal= backends (check with =audiocpp_server --version=). Use
+="backend": "metal"=: =hip= is not available, and the command-line
+default is =cuda=, so the server will not load models without it.
+
+| Item          | Path / value                                                 |
+|---------------+--------------------------------------------------------------|
+| Server binary | =/opt/homebrew/bin/audiocpp_server=                          |
+| Server config | =~/.config/audio-cpp/server.json=                            |
+| Models        | =~/git-repos/models/=                                        |
+| Offline ASR   | =qwen3-asr-1.7b=, =parakeet-tdt-0.6b-v3=                     |
+| Streaming ASR | =nemotron-3.5-asr-0.6b= (use =audio-cpp-language= ="en-US"=) |
+| Backend       | =metal=                                                      |
+
+=~/.config/audio-cpp/server.json= (JSON does not expand =~=, so the
+model paths must be absolute; replace =USER=):
+
+#+begin_example
+{
+  "host": "127.0.0.1",
+  "port": 8080,
+  "backend": "metal",
+  "lazy_load": true,
+  "max_loaded_models": 1,
+  "models": [
+    {
+      "id": "qwen3-asr-1.7b",
+      "family": "qwen3_asr",
+      "path": "/Users/USER/git-repos/models/Qwen3-ASR-1.7B-GGUF",
+      "task": "asr",
+      "mode": "offline"
+    },
+    {
+      "id": "parakeet-tdt-0.6b-v3",
+      "family": "parakeet_tdt",
+      "path": "/Users/USER/git-repos/models/Parakeet-TDT-0.6B-v3-GGUF",
+      "task": "asr",
+      "mode": "offline"
+    },
+    {
+      "id": "nemotron-3.5-asr-0.6b",
+      "family": "nemotron_asr",
+      "path": "/Users/USER/git-repos/models/Nemotron-3.5-ASR-Streaming-0.6B-GGUF",
+      "task": "asr",
+      "mode": "streaming"
+    }
+  ]
+}
+#+end_example
+
+Each =path= is the model directory containing the =.gguf= file (for
+example =parakeet-tdt-0.6b-v3-f16.gguf=). Start it manually:
+
+#+begin_src sh
+/opt/homebrew/bin/audiocpp_server --config ~/.config/audio-cpp/server.json
+#+end_src
+
+or let Emacs manage it (see [[*Local server management]]):
+
+#+begin_src elisp
+(setq audio-cpp-server-mode 'local
+      audio-cpp-server-command "/opt/homebrew/bin/audiocpp_server"
+      audio-cpp-server-config "~/.config/audio-cpp/server.json"
+      audio-cpp-model "parakeet-tdt-0.6b-v3")
+#+end_src
+
+An absolute =audio-cpp-server-command= avoids depending on
+=/opt/homebrew/bin= being in =exec-path=, which is often not the case
+for an Emacs started from the Dock. The server prints a warning that
+Metal is meant for portability; on an M1 Max all three models still
+transcribe faster than real time. Parakeet is the fastest (RTF about
+0.03 on a short clip).
 
 On a different machine, use any audio.cpp config; the package only needs
 the model =id= values you want to send. For a streaming model, keep an
@@ -316,6 +393,17 @@ the device:
 (setq audio-cpp-input-device "audio=Microphone (USB Audio)")
 #+end_src
 
+Or run =M-x audio-cpp-select-input-device=, which lists the devices
+(through FFmpeg on macOS/Windows, =pactl= on PulseAudio/PipeWire) and
+sets =audio-cpp-input-device= by *name*. On macOS, index =:0= is often
+a virtual device such as =ZoomAudioDevice= or =Microsoft Teams Audio=,
+which records silence and gives "Server returned an empty transcript".
+Device indexes shift when such apps are installed, so prefer the name:
+
+#+begin_src elisp
+(setq audio-cpp-input-device ":MacBook Pro Microphone")
+#+end_src
+
 Recording is converted to 16 kHz mono WAV by default, which is what many
 ASR models expect. Change =audio-cpp-sample-rate= and
 =audio-cpp-channels= if your model documents different requirements.
@@ -333,6 +421,9 @@ Instead of starting the server in a terminal, let Emacs own it:
       audio-cpp-server-config
       "~/git-repos/audio.cpp/server.json")
 #+end_src
+
+On macOS with Homebrew, use =/opt/homebrew/bin/audiocpp_server= and
+=~/.config/audio-cpp/server.json= instead (see [[*macOS (Homebrew, Apple Silicon)]]).
 
 Add extra server flags with =audio-cpp-server-args=, for example
 ='("--log" "--log-file" "server.log")=.

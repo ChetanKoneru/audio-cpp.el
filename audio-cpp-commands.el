@@ -96,9 +96,9 @@ Use `audio-cpp-save-corrections' or Customize to keep them."
 (defcustom audio-cpp-extra-commands nil
   "Voice commands of your own, as (PATTERN FUNCTION HELP).
 PATTERN is matched against the whole command, ignoring case and
-punctuation.  FUNCTION receives the regexp groups as arguments, or is
-called interactively when PATTERN has none.  These are tried before
-built-in commands."
+punctuation.  FUNCTION receives the regexp groups as arguments.  When
+PATTERN has none, commands are called interactively and other functions
+are called without arguments.  These are tried before built-in commands."
   :type '(repeat (list (regexp :tag "Pattern")
                        (function :tag "Function")
                        (string :tag "Help")))
@@ -179,6 +179,7 @@ Use command corrections too when COMMANDS is non-nil."
                  text t t)))))
     text))
 
+;;;###autoload
 (defun audio-cpp-correct (beg end correction &optional everywhere)
   "Replace text from BEG to END with CORRECTION and learn the correction.
 With EVERYWHERE, also fix every other occurrence in the buffer."
@@ -1071,17 +1072,21 @@ KIND is `text' or `command'."
           (regexp (audio-cpp--wake-regexp))
           (pos 0)
           pieces)
-      (while (string-match regexp text pos)
-        (let ((before (substring text pos (match-beginning 0)))
-              (after (substring text (match-end 0))))
-          (when (not (string-empty-p (string-trim before)))
+      (while (and (< pos (length text)) (string-match regexp text pos))
+        ;; Command parsing performs regexp searches of its own.
+        (let* ((wake-start (match-beginning 0))
+               (wake-end (match-end 0))
+               (wake (substring text wake-start wake-end))
+               (before (substring text pos wake-start))
+               (after (substring text wake-end)))
+          (when (not (string-empty-p before))
             (push (cons 'text before) pieces))
           (if (audio-cpp--find-commands after)
               (progn
                 (push (cons 'command after) pieces)
                 (setq pos (length text)))
-            (push (cons 'text (match-string 0 text)) pieces)
-            (setq pos (match-end 0)))))
+            (push (cons 'text wake) pieces)
+            (setq pos (max (1+ pos) wake-end)))))
       (when (< pos (length text))
         (push (cons 'text (substring text pos)) pieces))
       (nreverse pieces))))
@@ -1200,9 +1205,10 @@ spoken headings and list items.  Return the end position."
 (defun audio-cpp--execute-command (command raw)
   "Execute COMMAND, a (FUNCTION . ARGS), with RAW text available."
   (let ((audio-cpp-raw-command raw))
-    (if (cdr command)
-        (apply (car command) (cdr command))
-      (call-interactively (car command))))
+    (cond
+     ((cdr command) (apply (car command) (cdr command)))
+     ((commandp (car command)) (call-interactively (car command)))
+     (t (funcall (car command)))))
   (when audio-cpp-log-commands
     (message "audio-cpp command: %s" raw)))
 
@@ -1328,7 +1334,9 @@ when no command matched."
 (defun audio-cpp-cmd-scratch ()
   "Delete the last dictation."
   (pcase-let ((`(,start . ,end) audio-cpp--last-dictation))
-    (unless (and start (markerp start) (marker-buffer start))
+    (unless (and (markerp start) (markerp end)
+                 (eq (marker-buffer start) (current-buffer))
+                 (eq (marker-buffer end) (current-buffer)))
       (user-error "No dictation to scratch"))
     (let ((beg (marker-position start))
           (end (marker-position end)))
@@ -1357,13 +1365,12 @@ when no command matched."
 
 (defun audio-cpp-cmd-switch-buffer (name)
   "Switch to buffer NAME, or prompt for one."
-  (let ((consult (and (fboundp 'consult-buffer) 'consult-buffer)))
-    (if consult
-        (funcall consult)
-      (switch-to-buffer (or (and name (not (string-empty-p name)) name)
-                            (completing-read "Buffer: "
-                                             (mapcar #'buffer-name (buffer-list))
-                                             nil t))))))
+  (cond
+   ((and name (not (string-empty-p name))) (switch-to-buffer name))
+   ((fboundp 'consult-buffer) (funcall 'consult-buffer))
+   (t (switch-to-buffer
+       (completing-read "Buffer: " (mapcar #'buffer-name (buffer-list))
+                        nil t)))))
 
 (defun audio-cpp-cmd-run-command (name)
   "Run the Emacs command named NAME."

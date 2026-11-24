@@ -146,7 +146,11 @@ Each is (KEY . MODE), where MODE is `dictate' or `command'."
   :keymap audio-cpp-mode-map
   :group 'audio-cpp
   (if audio-cpp-mode
-      (audio-cpp--bind-keys)
+      (progn
+        (require 'audio-cpp)
+        (audio-cpp--bind-keys))
+    (audio-cpp--hold-end)
+    (setq audio-cpp--typed-run nil)
     (pcase-dolist (`(,key . ,command) audio-cpp--bound-keys)
       (when (eq (lookup-key audio-cpp-mode-map (kbd key)) command)
         (define-key audio-cpp-mode-map (kbd key) nil)))
@@ -242,19 +246,20 @@ With PUSH-TO-TALK, a hold stops recording on release."
 
 (defun audio-cpp--toggle-tapped (toggle)
   "No repeat followed: the press was a second tap, so call TOGGLE."
-  (if (and audio-cpp--press (input-pending-p))
-      (audio-cpp--hold-arm audio-cpp-hold-repeat-max
-                           (lambda () (audio-cpp--toggle-tapped toggle)))
-    (let ((key (and audio-cpp--press (audio-cpp--press-key audio-cpp--press)))
-          (last (and audio-cpp--press (audio-cpp--press-last audio-cpp--press))))
-      (audio-cpp--hold-end)
-      (condition-case err
-          (funcall toggle)
-        (error (message "%s" (error-message-string err))))
-      (when key
-        (setq audio-cpp--press (audio-cpp--make-press :key key :last last))
-        (audio-cpp--hold-arm audio-cpp-hold-initial-window
-                             #'audio-cpp--hold-end)))))
+  (when audio-cpp--press
+    (if (input-pending-p)
+        (audio-cpp--hold-arm audio-cpp-hold-repeat-max
+                             (lambda () (audio-cpp--toggle-tapped toggle)))
+      (let ((key (audio-cpp--press-key audio-cpp--press))
+            (last (audio-cpp--press-last audio-cpp--press)))
+        (audio-cpp--hold-end)
+        (condition-case err
+            (funcall toggle)
+          (error (message "%s" (error-message-string err))))
+        (when key
+          (setq audio-cpp--press (audio-cpp--make-press :key key :last last))
+          (audio-cpp--hold-arm audio-cpp-hold-initial-window
+                               #'audio-cpp--hold-end))))))
 
 ;;;; Push to talk
 
