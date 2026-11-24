@@ -11,12 +11,12 @@
 
 ;;; Commentary:
 ;;
-;; Run with: emacs -Q --batch -L . -L test -l test/audio-cpp-test.el \
-;;           -f ert-run-tests-batch-and-exit
+;; Run the tests in Emacs with `ert-run-tests-batch' after loading this file.
 
 ;;; Code:
 
 (require 'ert)
+(require 'org)
 (require 'audio-cpp)
 
 (defmacro audio-cpp-test--with-settings (&rest body)
@@ -460,7 +460,7 @@
         (set-marker audio-cpp--marker nil)))))
 
 (ert-deftest audio-cpp-test-cleanup-live-preserves-error-buffers ()
-  (let ((audio-cpp--last-error "boom")
+  (let ((audio-cpp--last-error "Boom")
         (audio-cpp-live-buffer-name "*audio-cpp-test-live*")
         (audio-cpp--live-process nil)
         (audio-cpp--live-input-process nil))
@@ -649,7 +649,10 @@
   (should (equal (audio-cpp--quote-curl-file "/tmp/a,b;c.wav")
                  "@\"/tmp/a,b;c.wav\""))
   (should (equal (audio-cpp--sanitize-terminal-text "hi\e[31m\nthere\a")
-                 "hi[31m\nthere")))
+                 "hi[31m there"))
+  (let ((audio-cpp-terminal-newline-policy 'keep))
+    (should (equal (audio-cpp--sanitize-terminal-text "hi\e[31m\nthere\a")
+                   "hi[31m\nthere"))))
 
 (ert-deftest audio-cpp-test-run-command-confirmation ()
   (let ((ran nil))
@@ -694,6 +697,236 @@
     (should (equal (buffer-substring-no-properties
                     (region-beginning) (region-end))
                    "world"))))
+
+(ert-deftest audio-cpp-test-regression-wake-dictation ()
+  "Keep ordinary wake words intact and always advance the wake scan."
+  (let ((audio-cpp-wake-words '("okay" "ok"))
+        (audio-cpp-wake-word-commands t)
+        (audio-cpp-extra-commands nil)
+        (audio-cpp-corrections nil)
+        (audio-cpp-corrections-learned nil)
+        (parser (symbol-function 'audio-cpp--find-commands)))
+    (dolist (text '("okay this is ordinary dictation"
+                    "we are okay with that"
+                    "okay we are okay with that ok fine"
+                    "okay okay ok fine"))
+      (let ((calls 0))
+        (cl-letf (((symbol-function 'audio-cpp--find-commands)
+                   (lambda (after)
+                     (when (> (cl-incf calls) 8)
+                       (ert-fail "Wake scan failed to make progress"))
+                     (funcall parser after))))
+          (let ((pieces (audio-cpp--split-wake text)))
+            (should (cl-every (lambda (piece) (eq (car piece) 'text))
+                              pieces))
+            (should (equal (mapconcat #'cdr pieces "") text)))
+          (with-temp-buffer
+            (let ((audio-cpp--last-dictation nil))
+              (audio-cpp-insert-dictation text))
+            (should (equal (buffer-string) text)))))))
+  (let ((audio-cpp-wake-words '("okay" "ok"))
+        (audio-cpp-wake-word-commands t))
+    (should (equal (audio-cpp--split-wake "okay ordinary okay new line")
+                   '((text . "okay") (text . " ordinary ")
+                     (command . " new line"))))))
+
+(ert-deftest audio-cpp-test-regression-zero-capture-commands ()
+  "Dispatch every built-in zero-capture pattern with its calling convention."
+  (let ((cases '(("go to top" beginning-of-buffer)
+                 ("go to bottom" end-of-buffer)
+                 ("go back" audio-cpp-cmd-go-back)
+                 ("save" save-buffer)
+                 ("undo" undo)
+                 ("redo" audio-cpp-cmd-redo)
+                 ("scratch that" audio-cpp-cmd-scratch)
+                 ("paste" yank)
+                 ("new line" newline)
+                 ("new paragraph" audio-cpp-cmd-new-paragraph)
+                 ("comment that" comment-line)
+                 ("close buffer" kill-current-buffer)
+                 ("other window" other-window)
+                 ("what can i say" audio-cpp-what-can-i-say)
+                 ("mark done" audio-cpp-cmd-mark-done)
+                 ("toggle todo" audio-cpp-cmd-toggle-todo)
+                 ("open agenda" org-agenda)))
+        (audio-cpp-extra-commands nil))
+    ;; Keep this table exhaustive when built-ins are added.
+    (should (equal (sort (mapcar #'cadr cases) #'string-lessp)
+                   (sort (cl-loop for (pattern function) in audio-cpp-commands
+                                  when (zerop (regexp-opt-depth pattern))
+                                  collect function)
+                         #'string-lessp)))
+    (pcase-dolist (`(,phrase ,function) cases)
+      (ert-info ((format "Voice command: %s" phrase))
+        (let ((interactive-p (commandp function)))
+          ;; Only replace the handler's side effects, not the dispatcher.
+          (cl-letf (((symbol-function function)
+                     (if interactive-p
+                         (lambda () (interactive) (insert "dispatched"))
+                       (lambda () (insert "dispatched")))))
+            (with-temp-buffer
+              (should (audio-cpp-run-command-text phrase))
+              (should (equal (buffer-string) "dispatched")))))))))
+
+(ert-deftest audio-cpp-test-regression-noninteractive-builtins ()
+  "Run real zero-argument handlers that are not interactive commands."
+  (let ((org-todo-keywords '((sequence "TODO" "|" "DONE")))
+        (org-use-fast-todo-selection nil))
+    (with-temp-buffer
+      (org-mode)
+      (let ((audio-cpp--go-from (copy-marker (point-min)))
+            (audio-cpp--last-dictation nil))
+        (should (audio-cpp-run-command-text "new paragraph"))
+        (should (equal (buffer-string) "\n\n"))
+        (should (audio-cpp-run-command-text "go back"))
+        (should (= (point) (point-min)))
+        (erase-buffer)
+        (insert "spoken")
+        (setq audio-cpp--last-dictation
+              (cons (copy-marker (point-min)) (copy-marker (point-max))))
+        (should (audio-cpp-run-command-text "scratch that"))
+        (should (equal (buffer-string) ""))
+        (insert "* TODO Task\n")
+        (goto-char (point-min))
+        (should (audio-cpp-run-command-text "mark done"))
+        (should (equal (org-get-todo-state) "DONE"))
+        (should (audio-cpp-run-command-text "toggle todo"))
+        (should-not (org-get-todo-state))))))
+
+(ert-deftest audio-cpp-test-regression-custom-interactive-command ()
+  "Preserve interactive argument gathering for custom no-capture commands."
+  (let ((audio-cpp-extra-commands
+         `(("custom test"
+            ,(lambda (argument)
+               (interactive (list "interactive argument"))
+               (insert argument))
+            "custom test"))))
+    (with-temp-buffer
+      (should (audio-cpp-run-command-text "custom test"))
+      (should (equal (buffer-string) "interactive argument")))))
+
+(ert-deftest audio-cpp-test-regression-scratch-marker-ownership ()
+  "Reject foreign, mixed, dead, missing, and non-marker dictation bounds."
+  (with-temp-buffer
+    (insert "foreign text")
+    (let ((foreign-start (copy-marker (point-min)))
+          (foreign-end (copy-marker (point-max))))
+      (with-temp-buffer
+        (insert "keep this text")
+        (let ((local-start (copy-marker (point-min)))
+              (local-end (copy-marker (point-max))))
+          (dolist (bounds (list (cons foreign-start foreign-end)
+                                (cons local-start foreign-end)
+                                (cons foreign-start local-end)
+                                (cons (make-marker) local-end)
+                                (cons local-start (make-marker))
+                                (cons local-start nil)
+                                (cons 1 local-end)))
+            (let ((audio-cpp--last-dictation bounds))
+              (should-error (audio-cpp-cmd-scratch) :type 'user-error)
+              (should (equal (buffer-string) "keep this text"))))))
+      (should (equal (buffer-string) "foreign text"))))
+  (let (bounds)
+    (with-temp-buffer
+      (insert "dead")
+      (setq bounds (cons (copy-marker 1) (copy-marker 5))))
+    (with-temp-buffer
+      (insert "keep")
+      (let ((audio-cpp--last-dictation bounds))
+        (should-error (audio-cpp-cmd-scratch) :type 'user-error)
+        (should (equal (buffer-string) "keep"))))))
+
+(ert-deftest audio-cpp-test-regression-switch-buffer-name ()
+  "Honor spoken names with Consult installed; prompt only without a name."
+  (let ((target (generate-new-buffer "*audio-cpp-switch-test*"))
+        consulted)
+    (unwind-protect
+        (save-window-excursion
+          (cl-letf (((symbol-function 'consult-buffer)
+                     (lambda () (setq consulted t))))
+            (should (audio-cpp-run-command-text
+                     (concat "switch to buffer " (buffer-name target))))
+            (should (eq (current-buffer) target))
+            (should-not consulted)
+            (dolist (name '(nil ""))
+              (setq consulted nil)
+              (audio-cpp-cmd-switch-buffer name)
+              (should consulted))))
+      (kill-buffer target))))
+
+(ert-deftest audio-cpp-test-regression-correct-autoload ()
+  "Generate a usable autoload for the correction command."
+  (require 'autoload)
+  (let ((source (concat (file-name-sans-extension
+                         (symbol-file 'audio-cpp-correct 'defun))
+                        ".el")))
+    (with-temp-buffer
+      (autoload-generate-file-autoloads
+       source (current-buffer)
+       (expand-file-name "audio-cpp-autoloads.el" (file-name-directory source)))
+      (goto-char (point-min))
+      (should (search-forward "(autoload 'audio-cpp-correct " nil t)))))
+
+(ert-deftest audio-cpp-test-regression-mode-lazy-require ()
+  "Load the core when enabling the separately autoloaded hold mode."
+  (let ((audio-cpp-mode nil)
+        (audio-cpp-mode-map (make-sparse-keymap))
+        (audio-cpp--bound-keys nil)
+        (audio-cpp--press nil)
+        (audio-cpp--typed-run nil)
+        (original-require (symbol-function 'require))
+        required)
+    (cl-progv '(features) (list (remq 'audio-cpp features))
+      (cl-letf (((symbol-function 'require)
+                 (lambda (feature &rest arguments)
+                   (if (eq feature 'audio-cpp)
+                       (progn (setq required t) (provide feature))
+                     (apply original-require feature arguments)))))
+        (unwind-protect
+            (progn
+              (should-not (featurep 'audio-cpp))
+              (audio-cpp-mode 1)
+              (should required)
+              (should (featurep 'audio-cpp)))
+          (audio-cpp-mode -1))))))
+
+(ert-deftest audio-cpp-test-regression-mode-disable-clears-timers ()
+  "Cancel a pending second tap and make a late callback harmless."
+  (let ((audio-cpp-mode t)
+        (audio-cpp-mode-map (make-sparse-keymap))
+        (audio-cpp--bound-keys nil)
+        (audio-cpp--press nil)
+        (audio-cpp--typed-run '(typed-run))
+        (last-command-event 'f7)
+        (now 0.0)
+        (toggles 0)
+        armed cancelled)
+    (cl-letf (((symbol-function 'audio-cpp--hold-now) (lambda () now))
+              ((symbol-function 'audio-cpp--recording-p) (lambda () nil))
+              ((symbol-function 'input-pending-p) (lambda () nil))
+              ((symbol-function 'run-at-time)
+               (lambda (_seconds _repeat callback)
+                 (let ((timer (list callback)))
+                   (push timer armed)
+                   timer)))
+              ((symbol-function 'cancel-timer)
+               (lambda (timer) (push timer cancelled))))
+      (let ((toggle (lambda () (cl-incf toggles))))
+        (audio-cpp--tap-or-hold toggle nil)
+        (setq now 0.1)
+        (audio-cpp--tap-or-hold toggle nil)
+        (let* ((timer (audio-cpp--press-timer audio-cpp--press))
+               (callback (car timer)))
+          (should (= toggles 1))
+          (audio-cpp-mode -1)
+          (should (memq timer cancelled))
+          (should-not audio-cpp--press)
+          (should-not audio-cpp--typed-run)
+          ;; Even a callback already dequeued before cancellation is inert.
+          (funcall callback)
+          (should (= toggles 1))
+          (should-not audio-cpp--press)
+          (should (= (length armed) 2)))))))
 
 (provide 'audio-cpp-test)
 ;;; audio-cpp-test.el ends here
