@@ -6,6 +6,7 @@
 
 ;; Author: Chetan Koneru <hadoopchetan@gmail.com>
 ;; Assisted-by: Gemini:gemini-4-argon
+;; Assisted-by: Codex:GPT-6
 ;; URL: https://github.com/ChetanKoneru/audio-cpp.el
 
 ;; This file is NOT part of GNU Emacs.
@@ -1328,7 +1329,6 @@ when no command matched."
 
 (defun audio-cpp-cmd-redo ()
   "Redo the last undone change."
-  (interactive)
   (if (fboundp 'undo-redo) (undo-redo) (undo)))
 
 (defun audio-cpp-cmd-scratch ()

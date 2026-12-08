@@ -1,6 +1,7 @@
 ;;; audio-cpp-test.el --- Tests for audio-cpp.el -*- lexical-binding: t; -*-
 
 ;; Copyright (C) 2026 audio-cpp.el contributors.
+;; Assisted-by: Codex:GPT-6
 
 ;; This file is NOT part of GNU Emacs.
 
@@ -675,7 +676,7 @@
       (progn
         (audio-cpp-mode 1)
         (should (eq (lookup-key audio-cpp-mode-map (kbd "<f7>"))
-                    'audio-cpp-voice-key)))
+                    'audio-cpp--voice-key-dispatch)))
     (audio-cpp-mode -1)))
 
 (ert-deftest audio-cpp-test-format-toggle ()

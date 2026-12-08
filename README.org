@@ -55,11 +55,12 @@ Put =audio-cpp.el=, =audio-cpp-commands.el=, =audio-cpp-hold.el= and
 (require 'audio-cpp)
 #+end_src
 
-With =use-package=:
+With =use-package= and a local checkout:
 
 #+begin_src elisp
 (use-package audio-cpp
   :load-path "/path/to/audio-cpp.el"
+  :demand t
   :custom
   (audio-cpp-baseurl "http://127.0.0.1:8080")
   (audio-cpp-model "parakeet-tdt-0.6b-v3")
@@ -69,12 +70,36 @@ With =use-package=:
   :bind
   (("C-c a r" . audio-cpp-run)
    ("C-c a f" . audio-cpp-file)
-   ("C-c a d" . audio-cpp-run-details)
-   ("C-c a l" . audio-cpp-run-live)
    ("C-c a c" . audio-cpp-run-command)
    ("C-c a e" . audio-cpp-correct)
    ("C-c a s" . audio-cpp-speak)))
 #+end_src
+
+Alternatively, install directly from GitHub with =use-package :vc=
+(requires Git and Emacs 30.1 or newer with its bundled =use-package=).
+This fetches the latest commit and installs the companion Elisp files:
+
+#+begin_src elisp
+(use-package audio-cpp
+  :vc (:url "https://github.com/ChetanKoneru/audio-cpp.el"
+       :rev :newest)
+  :demand t
+  :custom
+  (audio-cpp-baseurl "http://127.0.0.1:8080")
+  (audio-cpp-model "parakeet-tdt-0.6b-v3")
+  (audio-cpp-language "en")
+  :config
+  (audio-cpp-mode 1)
+  :bind
+  (("C-c a r" . audio-cpp-run)
+   ("C-c a f" . audio-cpp-file)
+   ("C-c a c" . audio-cpp-run-command)
+   ("C-c a e" . audio-cpp-correct)
+   ("C-c a s" . audio-cpp-speak)))
+#+end_src
+
+See the [[https://www.gnu.org/software/emacs/manual/html_node/use-package/Installing-package.html][use-package manual]] for =:vc= options.  Use
+=M-x package-vc-upgrade= to update the installed package.
 
 * Server setup
 
@@ -222,7 +247,7 @@ transcribe faster than real time. Parakeet is the fastest (RTF about
 On a different machine, use any audio.cpp config; the package only needs
 the model =id= values you want to send. For a streaming model, keep an
 entry with ="mode": "streaming"= and use that id with =audio-cpp-stream=
-or =audio-cpp-run-live=. The audio.cpp server README and
+or =audio-cpp-run=. The audio.cpp server README and
 =examples/server/= have per-family configs.
 
 * Basic use
@@ -242,8 +267,8 @@ or =audio-cpp-run-live=. The audio.cpp server README and
 - =M-x audio-cpp-select-model= fetches =/v1/models= and sets
   =audio-cpp-model=.
 - =M-x audio-cpp-select-language= picks a common language code.
-- =M-x audio-cpp-run-details= records and uses the details endpoint;
-  =M-x audio-cpp-file-details= does the same for a file.
+- Set =audio-cpp-details= to t to request timestamps and speakers with
+  =audio-cpp-run= or =audio-cpp-file=.
 - =M-x audio-cpp-show-last-result= shows the last response with word
   timestamps, segments and speaker turns.
 
@@ -256,6 +281,30 @@ before recording. To put the text in a separate buffer instead:
 #+begin_src elisp
 (setq audio-cpp-insert-text-at-point nil)
 #+end_src
+
+** Main commands
+
+| Command                         | Purpose                                      |
+|---------------------------------+----------------------------------------------|
+| =audio-cpp-run=                  | Start/stop dictation; choose live by model    |
+| =audio-cpp-file=                 | Transcribe a media file                      |
+| =audio-cpp-run-command=          | Record a spoken editing command              |
+| =audio-cpp-correct=              | Correct and learn a word or selection        |
+| =audio-cpp-speak=                | Speak the selection, or prompt for text      |
+| =audio-cpp-mode=                 | Enable tap/hold voice keys                   |
+| =audio-cpp-show-last-result=     | Inspect the most recent response             |
+| =audio-cpp-what-can-i-say=        | Show the spoken command vocabulary           |
+| =audio-cpp-select-model=         | Choose a server model                        |
+| =audio-cpp-select-language=      | Choose a language                            |
+| =audio-cpp-select-input-device=  | Choose a microphone                          |
+| =audio-cpp-server-start= / =audio-cpp-server-stop= | Manage a local server       |
+| =audio-cpp-save-corrections=     | Save learned corrections                     |
+
+The former =audio-cpp-run-details=, =audio-cpp-file-details=,
+=audio-cpp-run-live=, =audio-cpp-dictate=, =audio-cpp-command= and
+=audio-cpp-speak-region= remain callable from Lisp for compatibility,
+but are no longer separate =M-x= commands. Use =audio-cpp-details= for
+detailed results and =audio-cpp-mode= for tap/hold keys.
 
 * Tap, hold, streaming and voice commands
 
@@ -475,8 +524,8 @@ audio.cpp-specific and are rejected in that mode.
 
 * Details, timestamps and speakers
 
-Use =audio-cpp-run-details= / =audio-cpp-file-details=, or set
-=audio-cpp-details= to non-nil for all requests. The text is still
+Set =audio-cpp-details= to non-nil, then use =audio-cpp-run= or
+=audio-cpp-file=. The text is still
 inserted at point; the extra fields are stored in
 =audio-cpp--last-result= and shown with
 =M-x audio-cpp-show-last-result=:
@@ -520,12 +569,11 @@ end. This is for an uploaded file; live words while you speak use
 
 * Live transcription
 
-=M-x audio-cpp-run-live= streams raw 16 kHz mono PCM from FFmpeg to
+=M-x audio-cpp-run= automatically streams raw 16 kHz mono PCM from FFmpeg to
 =/v1/audio/transcriptions/live= while you speak. With
 =audio-cpp-live-inline= (the default), provisional words appear at point
 and settle after =audio-cpp-live-settle-delay=; with it nil, they appear
-in =*audio-cpp-live*=. Call =audio-cpp-run-live= again (or
-=audio-cpp-run=) to stop. The final transcript is inserted at point. The
+in =*audio-cpp-live*=. Call =audio-cpp-run= again to stop. The final transcript is inserted at point. The
 model must be configured with ="mode": "streaming"= on the server.
 
 #+begin_src elisp
@@ -559,7 +607,6 @@ added to the server config and loaded. Once one is configured:
 #+end_src
 
 - =M-x audio-cpp-speak= speaks the active region, or prompts for text.
-- =M-x audio-cpp-speak-region= speaks the region.
 - =audio-cpp-tts-options= is an alist or plist of model-specific
   options, encoded as the request's =options= object.
 - =audio-cpp-tts-keep-audio= keeps the generated WAV; otherwise it is
@@ -586,6 +633,8 @@ The package does not decode the base64 ="json"= response format.
 #+end_src
 
 - =audio-cpp-before-transcription-hook= runs before recording.
+- With inline live dictation, the result hooks run for each committed
+  chunk; a final revision may process replacement text again.
 - =audio-cpp-after-transcription-hook= runs in a temporary buffer
   containing the text, with point at the beginning for each function.
   Functions can edit the buffer and the result is inserted; emptying the

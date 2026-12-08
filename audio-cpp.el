@@ -6,7 +6,8 @@
 ;; Author: Imran Khan <imran@khan.ovh>
 ;; Maintainer: Chetan Koneru <hadoopchetan@gmail.com>
 ;; Assisted-by: Gemini:gemini-4-argon
-;; Version: 0.2.0
+;; Assisted-by: Codex:GPT-6
+;; Version: 0.3.0
 ;; Package-Requires: ((emacs "27.1"))
 ;; Keywords: multimedia, convenience
 ;; URL: https://github.com/ChetanKoneru/audio-cpp.el
@@ -51,7 +52,15 @@
 ;;   Corrections are learned, and commands can be given while dictating by
 ;;   saying a wake word.
 ;;
-;; See the README for server setup, examples and model-specific notes.
+;; Requires curl, FFmpeg, and a running audio.cpp server.  Set
+;; `audio-cpp-baseurl' to the server URL and `audio-cpp-model' to a model
+;; id from its configuration.  Start dictation with `audio-cpp-run',
+;; transcribe media with `audio-cpp-file', and enable `audio-cpp-mode'
+;; for F7/F8/F9 voice keys.  `audio-cpp-speak' reads the active region
+;; or prompts for text; it requires a server TTS model and an audio player.
+;; Set `audio-cpp-details' for timestamps and speaker labels.
+;;
+;; See the repository README for server setup and model-specific notes.
 
 ;;; Code:
 
@@ -746,7 +755,8 @@ through the server's `/v1/models' response."
   "Return the configured mode of the selected model, or nil.
 The value is a string such as \"offline\" or \"streaming\"."
   (let* ((id (audio-cpp--model-id))
-         (cached (assoc id audio-cpp--model-mode-cache)))
+         (key (cons (audio-cpp--base-url) id))
+         (cached (assoc key audio-cpp--model-mode-cache)))
     (if cached
         (cdr cached)
       (let* ((entries (audio-cpp--fetch-model-entries))
@@ -754,7 +764,7 @@ The value is a string such as \"offline\" or \"streaming\"."
                                   (equal (alist-get 'id item) id))
                                 entries))
              (mode (alist-get 'mode entry)))
-        (push (cons id mode) audio-cpp--model-mode-cache)
+        (push (cons key mode) audio-cpp--model-mode-cache)
         mode))))
 
 (defun audio-cpp--streaming-model-p ()
@@ -1540,30 +1550,26 @@ Handle spoken commands, corrections, structure and cursor placement."
       (set-marker audio-cpp--marker (point))
       (run-hooks 'audio-cpp-after-insert-hook))))
 
+(defun audio-cpp--process-text (text)
+  "Run post-processing hooks on TEXT and return the edited string."
+  (with-temp-buffer
+    (insert text)
+    (run-hook-wrapped
+     'audio-cpp-after-transcription-hook
+     (lambda (function)
+       (save-excursion
+         (goto-char (point-min))
+         (funcall function))
+       nil))
+    (buffer-string)))
+
 (defun audio-cpp--deliver-text (text)
   "Run the post-processing hooks on TEXT and insert or run the result."
-  (let ((buffer (get-buffer-create audio-cpp--stdout-buffer-name)))
-    (with-current-buffer buffer
-      (erase-buffer)
-      (insert text)
-      (goto-char (point-min))
-      (run-hook-wrapped
-       'audio-cpp-after-transcription-hook
-       (lambda (function)
-         (with-current-buffer buffer
-           (save-excursion
-             (goto-char (point-min))
-             (funcall function)))
-         ;; Continue running the remaining hook functions.
-         nil)))
-    (when (buffer-live-p buffer)
-      (setq text (with-current-buffer buffer (buffer-string)))
-      ;; A hook may intentionally discard the transcript by emptying the
-      ;; buffer; in that case do not insert anything.
-      (unless (string-empty-p text)
-        (if audio-cpp--command-request
-            (audio-cpp--run-command-result text)
-          (audio-cpp--insert-dictation-result text))))))
+  (setq text (audio-cpp--process-text text))
+  (unless (string-empty-p text)
+    (if audio-cpp--command-request
+        (audio-cpp--run-command-result text)
+      (audio-cpp--insert-dictation-result text))))
 
 (defun audio-cpp--deliver-result (result)
   "Store RESULT and deliver its text and details."
@@ -1720,21 +1726,17 @@ server."
   (interactive)
   (audio-cpp-run '(4)))
 
-;;;###autoload
 (defun audio-cpp-run-details (&optional arg)
   "Transcribe with the detailed audio.cpp endpoint.
 
 Works like `audio-cpp-run': record audio by default, or use prefix ARG
 to choose a media file.  The result is available afterwards through
 `audio-cpp-show-last-result'."
-  (interactive "P")
   (unless (audio-cpp--handle-active-session)
     (audio-cpp--start-session (audio-cpp--arg-file arg) t)))
 
-;;;###autoload
 (defun audio-cpp-file-details ()
   "Transcribe a media file using the detailed endpoint."
-  (interactive)
   (audio-cpp-run-details '(4)))
 
 ;;;###autoload
@@ -1767,16 +1769,12 @@ With prefix ARG, read a media file containing the command instead."
    (t
     (audio-cpp--start-session nil nil))))
 
-;;;###autoload
 (defun audio-cpp-dictate ()
   "Start or stop dictation; held down, dictate until released."
-  (interactive)
   (audio-cpp--voice-key 'dictate))
 
-;;;###autoload
 (defun audio-cpp-command ()
   "Start or stop a voice command; held down, command until released."
-  (interactive)
   (audio-cpp--voice-key 'command))
 
 ;;; Live transcription
@@ -1899,7 +1897,8 @@ REQUEST marks auth files as request-owned."
   "Commit provisional live text into the target buffer."
   (let ((text audio-cpp--live-provisional)
         command-p)
-    (when (and (not (string-empty-p text))
+    (when (and audio-cpp-live-inline
+               (not (string-empty-p text))
                audio-cpp-insert-text-at-point
                (markerp audio-cpp--marker)
                (buffer-live-p (marker-buffer audio-cpp--marker)))
@@ -1908,11 +1907,14 @@ REQUEST marks auth files as request-owned."
         (unless (and (markerp audio-cpp--live-commit-start)
                      (marker-buffer audio-cpp--live-commit-start))
           (setq audio-cpp--live-commit-start (copy-marker (point))))
-        (let ((pieces (audio-cpp--split-wake
-                       (audio-cpp-apply-corrections text))))
+        (let* ((processed (audio-cpp--process-text text))
+               (pieces (audio-cpp--split-wake
+                        (audio-cpp-apply-corrections processed))))
           (setq command-p
                 (cl-some (lambda (piece) (eq (car piece) 'command)) pieces))
-          (audio-cpp-insert-dictation text)
+          (unless (string-empty-p processed)
+            (audio-cpp-insert-dictation processed)
+            (run-hooks 'audio-cpp-after-insert-hook))
           (when command-p
             (setq audio-cpp--live-commit-start nil)))
         (set-marker audio-cpp--marker (point))
@@ -1946,7 +1948,6 @@ REQUEST marks auth files as request-owned."
 (defun audio-cpp-live-flush ()
   "Commit any provisional live text immediately.
 This is used before a key pressed during streaming dictation."
-  (interactive)
   (when (process-live-p audio-cpp--live-process)
     (audio-cpp--live-commit-provisional)))
 
@@ -2036,7 +2037,9 @@ This is used before a key pressed during streaming dictation."
       (audio-cpp--live-display))
      ((equal type "transcript.text.done")
       (setq audio-cpp--live-partial nil)
-      (audio-cpp--live-note-done (alist-get 'text event))
+      (if audio-cpp-live-inline
+          (audio-cpp--live-note-done (alist-get 'text event))
+        (setq audio-cpp--live-text (or (alist-get 'text event) "")))
       (audio-cpp--live-display))
      ((equal type "diarization.delta")
       (setq audio-cpp--live-turns
@@ -2114,7 +2117,8 @@ AUTH-FILE is the curl config owned by this live request."
   "Send EOF to curl on a normal EVENT, or report failure."
   (cond
    ((string= event "finished\n")
-    (audio-cpp--live-commit-provisional)
+    (when audio-cpp-live-inline
+      (audio-cpp--live-commit-provisional))
     (audio-cpp--hide-recording-overlay)
     (when (process-live-p audio-cpp--live-process)
       (condition-case nil
@@ -2179,7 +2183,8 @@ Delete only this request's AUTH-FILE, when supplied."
 If FFmpeg has already stopped but curl is still waiting for the
 server, a second invocation offers to kill the hanging request."
   (let ((curl audio-cpp--live-process))
-    (audio-cpp--live-commit-provisional)
+    (when audio-cpp-live-inline
+      (audio-cpp--live-commit-provisional))
     (audio-cpp--hide-recording-overlay)
     (cond
      ((process-live-p audio-cpp--live-input-process)
@@ -2286,7 +2291,6 @@ server, a second invocation offers to kill the hanging request."
        (audio-cpp--cleanup-live request-auth-file)
        (signal (car err) (cdr err))))))
 
-;;;###autoload
 (defun audio-cpp-run-live ()
   "Start or stop live PCM transcription.
 
@@ -2297,7 +2301,6 @@ inserted according to `audio-cpp-insert-text-at-point'.
 
 The model must be configured with `\"mode\": \"streaming\"' on the
 server.  `audio-cpp-run-live' handles the stop when called again."
-  (interactive)
   (if (process-live-p audio-cpp--live-process)
       (audio-cpp--stop-live)
     (audio-cpp--start-live)))
@@ -2615,10 +2618,8 @@ prompt for text.  Uses `audio-cpp-tts-model' (or `audio-cpp-model'),
            (read-string "Text to speak: "))))
   (audio-cpp--speak text))
 
-;;;###autoload
 (defun audio-cpp-speak-region (start end)
   "Generate and play speech for the region between START and END."
-  (interactive "r")
   (audio-cpp--speak (buffer-substring-no-properties start end)))
 
 (require 'audio-cpp-hold)

@@ -1,6 +1,14 @@
 ;;; audio-cpp-core-test.el --- Core regression tests -*- lexical-binding: t; -*-
 
+;; Copyright (C) 2026 audio-cpp.el contributors.
+;; Assisted-by: Codex:GPT-6
+;;
 ;; This file is not part of GNU Emacs.
+;;
+;; This program is free software; you can redistribute it and/or modify
+;; it under the terms of the GNU General Public License as published by
+;; the Free Software Foundation, either version 3 of the License, or (at
+;; your option) any later version.
 
 ;;; Commentary:
 ;;
@@ -245,6 +253,70 @@ Error opening input file .")
   (let ((audio-cpp-terminal-newline-policy 'keep))
     (should (equal (audio-cpp--sanitize-terminal-text "one\ntwo\r\nthree")
                    "one\ntwo\nthree"))))
+
+(ert-deftest audio-cpp-core-command-surface ()
+  "Expose the main workflows and keep old Lisp entry points callable."
+  (dolist (command '(audio-cpp-run audio-cpp-file audio-cpp-run-command
+                     audio-cpp-correct audio-cpp-speak audio-cpp-mode))
+    (should (commandp command)))
+  (dolist (function '(audio-cpp-run-details audio-cpp-file-details
+                      audio-cpp-run-live audio-cpp-dictate audio-cpp-command
+                      audio-cpp-speak-region audio-cpp-live-flush))
+    (should (fboundp function))
+    (should-not (commandp function))))
+
+(ert-deftest audio-cpp-core-model-cache-is-per-server ()
+  (let ((audio-cpp--model-mode-cache nil)
+        (audio-cpp-model "shared-id")
+        (audio-cpp-baseurl "http://first.test"))
+    (cl-letf (((symbol-function 'audio-cpp--fetch-model-entries)
+               (lambda ()
+                 `(((id . "shared-id")
+                    (mode . ,(if (equal audio-cpp-baseurl "http://first.test")
+                                 "streaming" "offline")))))))
+      (should (equal (audio-cpp--model-mode) "streaming"))
+      (setq audio-cpp-baseurl "http://second.test")
+      (should (equal (audio-cpp--model-mode) "offline")))))
+
+(ert-deftest audio-cpp-core-live-separate-buffer-delivers-once ()
+  (with-temp-buffer
+    (let ((audio-cpp-live-inline nil)
+          (audio-cpp-insert-text-at-point t)
+          (audio-cpp--marker (point-marker))
+          (audio-cpp--live-text "")
+          (audio-cpp--live-provisional "")
+          (audio-cpp--live-raw-committed "")
+          (audio-cpp--command-request nil)
+          (audio-cpp-after-transcription-hook nil)
+          (audio-cpp-after-insert-hook nil))
+      (cl-letf (((symbol-function 'audio-cpp--live-display) #'ignore)
+                ((symbol-function 'audio-cpp--cleanup-live) #'ignore)
+                ((symbol-function 'audio-cpp--buffer-string-safe)
+                 (lambda (_) "")))
+        (audio-cpp--live-handle-event
+         '((type . "transcript.text.done") (text . "hello")))
+        (should (equal (buffer-string) ""))
+        (audio-cpp--live-sentinel nil "finished\n")
+        (should (equal (buffer-string) "hello"))))))
+
+(ert-deftest audio-cpp-core-live-inline-runs-hooks ()
+  (with-temp-buffer
+    (let* ((audio-cpp-live-inline t)
+           (audio-cpp-insert-text-at-point t)
+           (audio-cpp--marker (point-marker))
+           (audio-cpp--live-commit-start nil)
+           (audio-cpp--live-provisional "hello")
+           (audio-cpp--live-raw-committed "")
+           (audio-cpp--live-overlay nil)
+           (audio-cpp--live-settle-timer nil)
+           (audio-cpp--live-input-process nil)
+           (calls 0)
+           (audio-cpp-after-transcription-hook
+            (list (lambda () (upcase-region (point-min) (point-max)))))
+           (audio-cpp-after-insert-hook (list (lambda () (cl-incf calls)))))
+      (audio-cpp--live-commit-provisional)
+      (should (equal (buffer-string) "HELLO"))
+      (should (= calls 1)))))
 
 (provide 'audio-cpp-core-test)
 ;;; audio-cpp-core-test.el ends here

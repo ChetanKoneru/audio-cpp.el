@@ -6,6 +6,7 @@
 
 ;; Author: Chetan Koneru <hadoopchetan@gmail.com>
 ;; Assisted-by: Gemini:gemini-4-argon
+;; Assisted-by: Codex:GPT-6
 ;; URL: https://github.com/ChetanKoneru/audio-cpp.el
 
 ;; This file is NOT part of GNU Emacs.
@@ -128,10 +129,10 @@ Each is (KEY . MODE), where MODE is `dictate' or `command'."
   (dolist (binding (append
                     (and audio-cpp-push-to-talk
                          (mapcar (lambda (entry)
-                                   (cons (car entry) #'audio-cpp-voice-key))
+                                   (cons (car entry) #'audio-cpp--voice-key-dispatch))
                                  audio-cpp-push-to-talk-keys))
                     (mapcar (lambda (entry)
-                              (cons (car entry) #'audio-cpp-voice-key))
+                              (cons (car entry) #'audio-cpp--voice-key-dispatch))
                             audio-cpp-toggle-keys)
                     (mapcar (lambda (key)
                               (cons key #'audio-cpp-correct))
@@ -390,7 +391,7 @@ With PUSH-TO-TALK, a hold stops recording on release."
      (t
       (audio-cpp--toggle-recording mode)))))
 
-(defun audio-cpp-voice-key ()
+(defun audio-cpp--voice-key-dispatch ()
   "Handle the voice key pressed, for `audio-cpp-mode'."
   (interactive)
   (audio-cpp--voice-key 'dictate))

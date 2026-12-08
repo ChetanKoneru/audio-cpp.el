@@ -6,6 +6,7 @@
 ;; Author: Imran Khan <imran@khan.ovh>
 ;; Maintainer: Chetan Koneru <hadoopchetan@gmail.com>
 ;; Assisted-by: Gemini:gemini-4-argon
+;; Assisted-by: Codex:GPT-6
 ;; URL: https://github.com/ChetanKoneru/audio-cpp.el
 
 ;; This file is NOT part of GNU Emacs.
