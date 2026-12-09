@@ -40,15 +40,16 @@ features:
 
 - Emacs 27.1 or newer
 - =curl=
-- =ffmpeg= (recording and media-file conversion)
+- =ffmpeg= for microphone recording and media-file conversion, or
+  miniaudio plus a C compiler for microphone-only use (see below)
 - A running audio.cpp server, or a local =audiocpp_server= binary that
   Emacs can start for you
 - =ffplay= (or another player) for the text-to-speech commands
 
 * Installation
 
-Put =audio-cpp.el=, =audio-cpp-commands.el=, =audio-cpp-hold.el= and
-=audio-cpp-languages.el= on your =load-path= and load the package:
+Put the five =audio-cpp*.el= libraries on your =load-path= and keep
+=csrc/= beside them for optional miniaudio builds, then load the package:
 
 #+begin_src elisp
 (add-to-list 'load-path "/path/to/audio-cpp.el")
@@ -291,6 +292,7 @@ before recording. To put the text in a separate buffer instead:
 | =audio-cpp-run-command=          | Record a spoken editing command              |
 | =audio-cpp-correct=              | Correct and learn a word or selection        |
 | =audio-cpp-speak=                | Speak the selection, or prompt for text      |
+| =audio-cpp-build-helper=         | Build the optional native microphone helper  |
 | =audio-cpp-mode=                 | Enable tap/hold voice keys                   |
 | =audio-cpp-show-last-result=     | Inspect the most recent response             |
 | =audio-cpp-what-can-i-say=        | Show the spoken command vocabulary           |
@@ -336,6 +338,12 @@ live endpoint. Provisional text appears at point with a 🎤 mark and is
 committed after =audio-cpp-live-settle-delay= seconds without new words,
 or when you stop. =audio-cpp-live-inline= nil restores the separate
 =*audio-cpp-live*= buffer.
+
+Model-mode discovery runs in the background and refreshes successful
+results after 60 seconds; failures are cached for 5 seconds. An uncached
+model starts with ordinary recording until discovery completes.
+=M-x audio-cpp-select-model= fetches metadata explicitly if you want live
+streaming on the first dictation.
 
 The current config's streaming model is:
 
@@ -424,9 +432,102 @@ is called interactively when the pattern has no groups.
 Helpers include =audio-cpp-parse-number=, =audio-cpp-part-range=,
 =audio-cpp-with-input= and =audio-cpp-downcase-first-word=.
 
+** Miniaudio microphone backend (macOS and Linux)
+
+Miniaudio is an optional alternative to FFmpeg for microphone capture.
+It supports both WAV recording and live raw PCM streaming. FFmpeg is
+still used when you transcribe an existing media file. Set the backend:
+
+#+begin_src elisp
+(setq audio-cpp-recording-backend 'miniaudio)
+#+end_src
+
+The first capture or device-selection command starts a background build
+if the helper is missing or its source/build fingerprint has changed.
+Retry the command when the helper-ready message appears; recording never
+starts unexpectedly after compilation. This needs a C compiler: install the Xcode Command Line Tools (=xcode-select --install=)
+on macOS, or your distribution's C build tools on Linux. Loading the
+package and compiling the helper do not open a microphone.
+
+To build automatically when your =use-package= installation is configured:
+
+#+begin_src elisp
+(use-package audio-cpp
+  :vc (:url "https://github.com/ChetanKoneru/audio-cpp.el"
+       :rev :newest)
+  :demand t
+  :custom
+  (audio-cpp-recording-backend 'miniaudio)
+  (audio-cpp-baseurl "http://127.0.0.1:8080")
+  (audio-cpp-model "parakeet-tdt-0.6b-v3")
+  :config
+  (audio-cpp-build-helper)
+  (audio-cpp-mode 1))
+#+end_src
+
+The build is reused on subsequent startups. Explicit
+=audio-cpp-build-helper= calls (including the configuration above) wait
+for compilation; automatic first-use builds run in the background. Plain MELPA installs do not
+run native build commands; the same configuration hook or the automatic
+first-use build handles that case. Binaries live in
+=audio-cpp-miniaudio-build-directory= (under =~/.emacs.d/audio-cpp/native/=
+by default), so the package directory can be read-only.
+=M-x audio-cpp-build-helper= builds explicitly; a prefix forces rebuilding.
+See =*audio-cpp-build*= if compilation fails.
+
+Use =M-x audio-cpp-select-input-device= to list miniaudio microphones.
+The selector stores the exact name in =audio-cpp-miniaudio-device=
+(or an index when multiple devices share that name),
+separately from the FFmpeg device setting. This survives ordinary device
+index changes. Nil uses the system default, and an integer selects a
+current index. Device names containing spaces are passed as one argument.
+
+To follow the microphone selected in your OS sound settings, leave
+=audio-cpp-miniaudio-device= nil (the default), or choose *System default*
+in =M-x audio-cpp-select-input-device=. The device prompt defaults to
+*System default*, so pressing Enter selects it. The OS default is resolved
+when each recording starts; changing it during a recording is not guaranteed
+to switch an already-open capture stream.
+
+#+begin_src elisp
+(setq audio-cpp-recording-backend 'miniaudio
+      audio-cpp-miniaudio-device nil)
+#+end_src
+
+#+begin_src elisp
+(audio-cpp-select-input-device "MacBook Pro Microphone")
+;; Or configure a device without prompting:
+(setq audio-cpp-miniaudio-device "MacBook Pro Microphone")
+#+end_src
+
+The helper's manual build commands are also in =csrc/audio-cpp-mic.c=:
+
+#+begin_src sh
+make helper
+./csrc/audio-cpp-mic --list
+./csrc/audio-cpp-mic --device 0 --rate 16000 --channels 1 > capture.s16le
+./csrc/audio-cpp-mic --device-name "MacBook Pro Microphone" --output capture.wav
+#+end_src
+
+The helper buffers up to ten seconds of capture by default;
+=--buffer-seconds N= accepts 1 through 60. A full buffer reports an overflow
+rather than silently losing words. Send SIGINT (Ctrl-C) or SIGTERM to stop
+and finalize a WAV, or use
+=--timeout 5=. =--list= prints JSON; raw stdout contains only little-endian
+16-bit PCM. Stopping live capture drains pending audio before ending the
+upload. If the downstream reader remains blocked, invoke stop again to
+cancel the draining upload. Set =audio-cpp-miniaudio-program= to an existing helper to bypass
+compilation, or set =audio-cpp-miniaudio-auto-build= to nil for manual builds.
+
+The bundled [[https://github.com/mackron/miniaudio][miniaudio]] header is pinned to commit
+=877ea4a7c2601c7b0f2a44e83dfac42e6470fea6=; provenance and its
+public-domain/MIT-0 license choice are recorded in =csrc/README.md= and
+the original header. The helper currently supports POSIX macOS and Linux;
+use the FFmpeg backend on Windows.
+
 ** Microphone setup
 
-The defaults are:
+For the default FFmpeg backend, the defaults are:
 
 | Platform | =audio-cpp-input-format= | =audio-cpp-input-device= |
 |----------+--------------------------+--------------------------|
@@ -699,8 +800,17 @@ or directly:
 
 #+begin_src sh
 emacs -Q --batch -L . -L test \
-  -l test/audio-cpp-test.el -f ert-run-tests-batch-and-exit
+  -l test/audio-cpp-test.el -l test/audio-cpp-core-test.el \
+  -l test/audio-cpp-miniaudio-test.el \
+  -l test/audio-cpp-command-review-test.el \
+  -l test/audio-cpp-correction-review-test.el \
+  -l test/audio-cpp-hold-review-test.el \
+  -l test/audio-cpp-session-review-test.el -f ert-run-tests-batch-and-exit
 #+end_src
+
+Run =make test-helper= to compile and test miniaudio using a null audio
+backend; these tests do not access physical audio devices. CI runs them
+on macOS and Linux.
 
 The tests are offline: they check request construction, response and SSE
 parsing, result formatting and insertion behaviour. An integration test
