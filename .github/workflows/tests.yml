@@ -28,6 +28,11 @@ jobs:
         with:
           version: ${{ matrix.emacs_version }}
 
+      - name: Install FFmpeg
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends ffmpeg
+
       - name: Byte-compile
         run: make compile
 
