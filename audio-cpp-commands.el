@@ -30,21 +30,24 @@
 (require 'cl-lib)
 (require 'subr-x)
 (require 'thingatpt)
+(require 'imenu)
 
-(declare-function markdown-code-block-at-pos "markdown-mode" (pos))
-(declare-function org-insert-heading-respect-content "org" (&optional arg invisible-ok))
-(declare-function org-insert-subheading "org" (arg &optional invisible-ok))
-(declare-function org-insert-item "org" (&optional checkbox))
-(declare-function org-indent-item "org" (&optional arg))
-(declare-function org-in-item-p "org" ())
-(declare-function org-at-item-checkbox-p "org" ())
+(declare-function markdown-code-block-at-pos "ext:markdown-mode" (pos))
+(declare-function org-insert-heading-respect-content "org" (&optional invisible-ok))
+(declare-function org-insert-subheading "org" (arg))
+(declare-function org-insert-item "org-list" (&optional checkbox))
+(declare-function org-indent-item "org-list" ())
+(declare-function org-in-item-p "org-list" ())
+(declare-function org-at-item-checkbox-p "org-list" ())
 (declare-function org-todo "org" (&optional arg))
 (declare-function org-schedule "org" (arg &optional time))
-(declare-function org-agenda "org-agenda" (&rest args))
+(declare-function org-agenda "org-agenda" (&optional arg keys restriction))
 (declare-function org-agenda-todo "org-agenda" (&optional arg))
 (declare-function org-agenda-schedule "org-agenda" (arg &optional time))
-(declare-function org-read-date "org" (&optional with-time to-time from-string &rest _))
-(declare-function imenu--make-index-alist "imenu" (&optional noerror))
+(declare-function org-read-date "org"
+  (&optional with-time to-time from-string prompt default-time default-input inactive))
+(defvar org-emph-re)
+(defvar org-verbatim-re)
 
 (defgroup audio-cpp-commands nil
   "Voice commands and dictation cleanup for audio-cpp."
@@ -141,11 +144,12 @@ Commands listed in `audio-cpp-safe-commands' run without prompting."
 
 (defun audio-cpp--correction-regexp (wrong)
   "Return a regexp matching the whole phrase WRONG."
-  (concat "\\_<"
-          (mapconcat #'regexp-quote
-                     (split-string wrong "[ \t]+" t)
-                     "[[:space:]]+")
-          "\\_>"))
+  (let ((phrase (string-trim wrong)))
+    (concat (if (string-match-p "\\`[[:word:]_]" phrase) "\\_<" "\\B")
+            (mapconcat #'regexp-quote
+                       (split-string phrase "[ \t]+" t)
+                       "[[:space:]]+")
+            (if (string-match-p "[[:word:]_]\\'" phrase) "\\_>" "\\B"))))
 
 (defun audio-cpp--match-case (old new)
   "Return NEW in the case of OLD, roughly."
@@ -164,7 +168,8 @@ Commands listed in `audio-cpp-safe-commands' run without prompting."
 Use command corrections too when COMMANDS is non-nil."
   (if (not audio-cpp-format-dictation)
       text
-    (dolist (pair (append audio-cpp-corrections-learned
+    (let ((case-fold-search t))
+      (dolist (pair (append audio-cpp-corrections-learned
                           (when commands audio-cpp-corrections-commands)
                           audio-cpp-corrections))
       (let ((wrong (car pair))
@@ -177,7 +182,7 @@ Use command corrections too when COMMANDS is non-nil."
                  (lambda (match)
                    (audio-cpp--match-case
                     (substring-no-properties match) right))
-                 text t t)))))
+                 text t t))))))
     text))
 
 ;;;###autoload
@@ -198,19 +203,33 @@ With EVERYWHERE, also fix every other occurrence in the buffer."
   (barf-if-buffer-read-only)
   (unless (and (stringp correction) (not (string-empty-p (string-trim correction))))
     (user-error "No correction given"))
+  (when (= beg end)
+    (user-error "Select text to correct"))
   (let ((wrong (buffer-substring-no-properties beg end))
-        (right (string-trim correction)))
+        (right (string-trim correction))
+        (start (copy-marker beg))
+        (finish (copy-marker end t)))
     (undo-boundary)
-    (goto-char beg)
-    (delete-region beg end)
-    (insert right)
-    (push (cons (downcase wrong) right) audio-cpp-corrections-learned)
-    (when everywhere
-      (save-excursion
-        (goto-char (point-min))
-        (let ((regexp (audio-cpp--correction-regexp wrong)))
-          (while (re-search-forward regexp nil t)
-            (replace-match (audio-cpp--match-case wrong right) t t)))))
+    (unwind-protect
+        (progn
+          (when everywhere
+            (save-excursion
+              (goto-char (point-min))
+              (let ((regexp (audio-cpp--correction-regexp wrong))
+                    (case-fold-search t))
+                (while (re-search-forward regexp nil t)
+                  ;; Replace the selected occurrence separately and literally.
+                  (unless (and (< (match-beginning 0) finish)
+                               (> (match-end 0) start))
+                    (replace-match
+                     (audio-cpp--match-case (match-string-no-properties 0) right)
+                     t t))))))
+          (goto-char start)
+          (delete-region start finish)
+          (insert right)
+          (push (cons (downcase wrong) right) audio-cpp-corrections-learned))
+      (set-marker start nil)
+      (set-marker finish nil))
     (message "Learned correction: %s -> %s" wrong right)
     (when audio-cpp-corrections-autosave
       (audio-cpp-save-corrections))))
@@ -235,54 +254,99 @@ With EVERYWHERE, also fix every other occurrence in the buffer."
     ("twenty" . 20) ("thirty" . 30) ("forty" . 40) ("fifty" . 50)
     ("sixty" . 60) ("seventy" . 70) ("eighty" . 80) ("ninety" . 90)))
 
+(defun audio-cpp--number-under-hundred (words)
+  "Parse cardinal number WORDS below one hundred."
+  (let ((first (cdr (assoc (car words) audio-cpp--number-words)))
+        (second (cdr (assoc (cadr words) audio-cpp--number-words))))
+    (cond
+     ((and first (= (length words) 1)) first)
+     ((and first (>= first 20) second (<= 1 second 9)
+           (= (length words) 2))
+      (+ first second))
+     (t (user-error "Invalid number: %s" (string-join words " "))))))
+
+(defun audio-cpp--number-under-thousand (words)
+  "Parse cardinal number WORDS below one thousand."
+  (if (equal (cadr words) "hundred")
+      (let ((hundreds (if (equal (car words) "a") 1
+                        (cdr (assoc (car words) audio-cpp--number-words))))
+            (rest (cddr words)))
+        (unless (and hundreds (<= 1 hundreds 9))
+          (user-error "Invalid hundreds: %s" (string-join words " ")))
+        (when (equal (car rest) "and")
+          (setq rest (cdr rest))
+          (unless rest (user-error "Missing number after and")))
+        (+ (* hundreds 100)
+           (if rest (audio-cpp--number-under-hundred rest) 0)))
+    (audio-cpp--number-under-hundred words)))
+
+(defun audio-cpp--number-integer (text)
+  "Parse nonnegative integer TEXT, in digits or cardinal words."
+  (if (string-match-p
+       "\\`\\(?:[0-9]+\\|[0-9]\\{1,3\\}\\(?:,[0-9]\\{3\\}\\)+\\)\\'" text)
+      (string-to-number (replace-regexp-in-string "," "" text))
+    (let ((words (split-string text "[ \t-]+" t))
+          (total 0) (limit 1000000000) group)
+      (dolist (word words)
+        (let ((scale (cdr (assoc word '(("million" . 1000000)
+                                        ("thousand" . 1000))))))
+          (if (not scale)
+              (push word group)
+            (unless (and group (< scale limit))
+              (user-error "Invalid number scale: %s" text))
+            (setq group (nreverse group))
+            (when (and (> total 0) (equal (car group) "and"))
+              (setq group (cdr group)))
+            (let ((amount (if (equal group '("a")) 1
+                            (audio-cpp--number-under-thousand group))))
+              (unless (> amount 0)
+                (user-error "Invalid number scale: %s" text))
+              (setq total (+ total (* scale amount))
+                    limit scale
+                    group nil)))))
+      (setq group (nreverse group))
+      (when (and (> total 0) (equal (car group) "and"))
+        (setq group (cdr group))
+        (unless group (user-error "Missing number after and")))
+      (cond
+       (group (+ total (audio-cpp--number-under-thousand group)))
+       ((> total 0) total)
+       (t (user-error "No number given"))))))
+
 (defun audio-cpp-parse-number (text &optional whole noerror)
-  "Return the number TEXT says, in digits or words.
-With WHOLE, reject decimals.  With NOERROR, return nil instead of
-signalling an error."
-  (let ((text (downcase (string-trim (or text "")))))
-    (condition-case err
-        (cond
-         ((string-empty-p text)
-          (if noerror nil (user-error "No number given")))
-         ((string-match-p "\\`[0-9][0-9,]*\\'" text)
-          (string-to-number (replace-regexp-in-string "," "" text)))
-         ((and whole (string-match-p "\\bpoint\\b\\|\\bdecimal\\b\\|\\." text))
-          (if noerror nil (user-error "Not a whole number: %s" text)))
-         (t
-          (let ((total 0) (current 0) (seen nil) (last-scale nil))
-            (dolist (word (split-string text "[ \t-]+" t))
-              (cond
-               ((member word '("and" "a")) (setq seen t))
-               ((string= word "hundred")
-                (when (eq last-scale 'hundred)
-                  (user-error "Can't parse number %S: repeated %S" text word))
-                (setq current (* (max 1 current) 100)
-                      last-scale 'hundred
-                      seen t))
-               ((string= word "thousand")
-                (when (eq last-scale 'thousand)
-                  (user-error "Can't parse number %S: repeated %S" text word))
-                (setq total (+ total (* (max 1 current) 1000))
-                      current 0
-                      last-scale 'thousand
-                      seen t))
-               ((string= word "million")
-                (when (eq last-scale 'million)
-                  (user-error "Can't parse number %S: repeated %S" text word))
-                (setq total (+ total (* (max 1 current) 1000000))
-                      current 0
-                      last-scale 'million
-                      seen t))
-               ((cdr (assoc word audio-cpp--number-words))
-                (setq current (+ current (cdr (assoc word audio-cpp--number-words)))
-                      last-scale nil
-                      seen t))
-               (t (user-error "Can't parse number %S: %S" text word))))
-            (if (not seen)
-                (if noerror nil (user-error "Can't parse number %S" text))
-              (+ total current)))))
-      (error
-       (if noerror nil (signal (car err) (cdr err)))))))
+  "Return the nonnegative number TEXT says, in digits or cardinal words.
+Decimals may use a dot, or point/decimal followed by individual digits.
+With WHOLE, reject decimals.  With NOERROR, return nil for invalid input."
+  (save-match-data
+    (let ((text (downcase (string-trim (or text "")))))
+      (condition-case err
+          (cond
+           ((string-match "\\`\\([0-9,]*\\)\\.\\([0-9]+\\)\\'" text)
+            (when whole (user-error "Not a whole number: %s" text))
+            (let ((integer (match-string 1 text)) (fraction (match-string 2 text)))
+              (string-to-number
+               (format "%s.%s" (if (string-empty-p integer) 0
+                                 (audio-cpp--number-integer integer))
+                       fraction))))
+           ((string-match "\\`\\(.*?\\)\\(?: \\|\\`\\)\\(?:point\\|decimal\\) \\(.+\\)\\'" text)
+            (when whole (user-error "Not a whole number: %s" text))
+            (let* ((integer (match-string 1 text))
+                   (fraction (match-string 2 text))
+                   (digits
+                    (mapconcat
+                     (lambda (word)
+                       (if (string-match-p "\\`[0-9]+\\'" word) word
+                         (let ((digit (cdr (assoc word audio-cpp--number-words))))
+                           (unless (and digit (<= 0 digit 9))
+                             (user-error "Invalid decimal digit: %s" word))
+                           (number-to-string digit))))
+                     (split-string fraction "[ \t-]+" t) "")))
+              (string-to-number
+               (format "%s.%s" (if (string-empty-p integer) 0
+                                 (audio-cpp--number-integer integer))
+                       digits))))
+           (t (audio-cpp--number-integer text)))
+        (user-error (if noerror nil (signal (car err) (cdr err))))))))
 
 (defun audio-cpp--count (text)
   "Return the number TEXT says, or 1 when it is nil."
@@ -382,9 +446,11 @@ signalling an error."
           ((string-match (concat "\\`\\(?:the \\)?\\(last\\|previous\\|next\\)"
                                  "\\(?: \\(.+?\\)\\)? " audio-cpp--unit-regexp "\\'")
                          spec)
-           (let ((n (audio-cpp--count (match-string 2 spec)))
-                 (unit (match-string 3 spec)))
-             (cons (if (equal (match-string 1 spec) "next")
+           (let* ((direction (match-string 1 spec))
+                  (count (match-string 2 spec))
+                  (unit (match-string 3 spec))
+                  (n (audio-cpp--count count)))
+             (cons (if (equal direction "next")
                        (audio-cpp--next-units n unit)
                      (audio-cpp--last-units n unit))
                    (equal unit "line"))))
@@ -647,17 +713,36 @@ Limit the search to BEG and END when given."
       (_ (user-error "Unknown format style: %s" style)))))
 
 (defun audio-cpp--strip-formatting (beg end)
-  "Remove known markup from BEG to END."
-  (save-excursion
-    (dolist (style '("bold" "italic" "underline" "code" "verbatim" "strike"))
-      (let ((pair (audio-cpp--markup style)))
-        (goto-char beg)
-        (while (re-search-forward
-                (concat (regexp-quote (car pair))
-                        "\\([^\n]+?\\)"
-                        (regexp-quote (cdr pair)))
-                end t)
-          (replace-match "\\1" t))))))
+  "Remove markup entirely within BEG to END and return the new end.
+Use Org's emphasis boundaries in Org buffers so identifiers such as
+snake_case remain literal.  Text outside the target is never changed."
+  (let ((limit (copy-marker end t)))
+    (unwind-protect
+        (save-excursion
+          (if (derived-mode-p 'org-mode)
+              (dolist (regexp (list org-emph-re org-verbatim-re))
+                (goto-char (max (point-min) (1- beg)))
+                (while (re-search-forward regexp (min (point-max) (1+ limit)) t)
+                  (let ((start (match-beginning 2)) (finish (match-end 2)))
+                    (when (and (>= start beg) (<= finish limit))
+                      (delete-region (1- finish) finish)
+                      (delete-region start (1+ start))
+                      (goto-char (max (point-min) (1- start)))))))
+            (dolist (style '("bold" "italic" "underline" "code" "strike"))
+              (let* ((pair (audio-cpp--markup style))
+                     (open (car pair)) (close (cdr pair))
+                     (regexp (concat (regexp-quote open) "[^\n]+?"
+                                     (regexp-quote close))))
+                (goto-char beg)
+                (while (re-search-forward regexp limit t)
+                  (let ((start (match-beginning 0)) (finish (match-end 0)))
+                    (unless (or (memq (char-syntax (or (char-before start) ?\s)) '(?w ?_))
+                                (memq (char-syntax (or (char-after finish) ?\s)) '(?w ?_)))
+                      (delete-region (- finish (length close)) finish)
+                      (delete-region start (+ start (length open)))
+                      (goto-char start)))))))
+          (marker-position limit))
+      (set-marker limit nil))))
 
 (defun audio-cpp-cmd-format (style target)
   "Format the spoken TARGET with STYLE."
@@ -668,7 +753,7 @@ Limit the search to BEG and END when given."
          (end (cdr range)))
     (if (member style '("plain" "normal" "none"))
         (progn
-          (audio-cpp--strip-formatting beg end)
+          (setq end (audio-cpp--strip-formatting beg end))
           (deactivate-mark)
           (goto-char end)
           (message "Removed formatting"))
@@ -735,7 +820,7 @@ When ALL is non-nil replace every occurrence, otherwise the nearest."
 
 (defun audio-cpp--replace-splits (spec)
   "Return (A . B) splits of SPEC at \"with\", longest A first."
-  (audio-cpp--splits spec " with "))
+  (nreverse (audio-cpp--splits spec " with ")))
 
 (defun audio-cpp-cmd-replace (spec)
   "Replace text described by SPEC, as \"A with B in TARGET\"."
@@ -744,10 +829,11 @@ When ALL is non-nil replace every occurrence, otherwise the nearest."
          (everywhere (string-match "\\`\\(.*\\) everywhere\\'" spec))
          (spec (if everywhere (string-trim (match-string 1 spec)) spec))
          (scope (when (string-match "\\`\\(.*\\) in \\(.+\\)\\'" spec)
-                  (let ((range (audio-cpp--structural-range
-                                (downcase (match-string 2 spec)))))
+                  (let* ((replacement (match-string 1 spec))
+                         (target (match-string 2 spec))
+                         (range (audio-cpp--structural-range (downcase target))))
                     (when range
-                      (setq spec (string-trim (match-string 1 spec)))
+                      (setq spec (string-trim replacement))
                       (cons (nth 0 range) (nth 1 range))))))
          (done nil))
     (dolist (pair (audio-cpp--replace-splits spec))
@@ -771,7 +857,7 @@ When ALL is non-nil replace every occurrence, otherwise the nearest."
             (let ((range (cond
                           (everywhere (cons (point-min) (point-max)))
                           (scope scope)
-                          (t (ignore-errors (audio-cpp--find a))))))
+                          (t (audio-cpp--nearest (audio-cpp--phrase-regexp a))))))
               (when (and range (not (string-empty-p a)))
                 (let ((count (audio-cpp--replace-in-range
                               a b (car range) (cdr range)
@@ -788,7 +874,7 @@ When ALL is non-nil replace every occurrence, otherwise the nearest."
 (defun audio-cpp-cmd-go (where phrase)
   "Go WHERE (before or after) the nearest PHRASE."
   (let ((range (audio-cpp--target phrase)))
-    (setq audio-cpp--go-from (point-marker))
+    (audio-cpp--remember-go-from)
     (goto-char (if (equal where "before") (car range) (cdr range)))
     (setq audio-cpp--last-word-target
           (list :regexp (audio-cpp--phrase-regexp phrase) :kind where))))
@@ -796,15 +882,25 @@ When ALL is non-nil replace every occurrence, otherwise the nearest."
 (defun audio-cpp-cmd-go-edge (edge unit)
   "Go to the EDGE (beginning or end) of the UNIT at point."
   (let ((range (audio-cpp--this-unit unit)))
-    (setq audio-cpp--go-from (point-marker))
+    (audio-cpp--remember-go-from)
     (goto-char (if (member edge '("start" "beginning")) (car range) (cdr range)))))
+
+(defun audio-cpp--remember-go-from ()
+  "Remember point for a later spoken move, releasing the old marker."
+  (when (markerp audio-cpp--go-from)
+    (set-marker audio-cpp--go-from nil))
+  (setq audio-cpp--go-from (point-marker)))
 
 (defun audio-cpp-cmd-go-back ()
   "Go back to where point was before the last spoken move."
-  (unless (and audio-cpp--go-from (markerp audio-cpp--go-from))
+  (unless (and (markerp audio-cpp--go-from)
+               (buffer-live-p (marker-buffer audio-cpp--go-from)))
     (user-error "No earlier spoken move"))
-  (let ((here (point-marker)))
-    (goto-char audio-cpp--go-from)
+  (let ((here (point-marker))
+        (destination audio-cpp--go-from))
+    (switch-to-buffer (marker-buffer destination))
+    (goto-char destination)
+    (set-marker destination nil)
     (setq audio-cpp--go-from here)))
 
 (defun audio-cpp-cmd-go-line (number)
@@ -812,10 +908,25 @@ When ALL is non-nil replace every occurrence, otherwise the nearest."
   (goto-char (point-min))
   (forward-line (1- (audio-cpp-parse-number number t))))
 
+(defun audio-cpp--flatten-imenu (index &optional prefix)
+  "Return leaf entries from Imenu INDEX, qualified by optional PREFIX."
+  (cl-mapcan
+   (lambda (item)
+     (when (and (consp item) (stringp (car item)))
+       (let ((label (if prefix (concat prefix " / " (car item)) (car item))))
+         (if (and (consp (cdr item)) (consp (cadr item)))
+             (audio-cpp--flatten-imenu (cdr item) label)
+           (list (cons label (cdr item)))))))
+   index))
+
 (defun audio-cpp-cmd-go-heading (name)
   "Go to the heading named NAME."
-  (require 'imenu)
-  (let ((index (imenu--make-index-alist t)))
+  (let ((case-fold-search t)
+        (index (audio-cpp--flatten-imenu
+                (save-excursion
+                  (save-restriction
+                    (widen)
+                    (funcall imenu-create-index-function))))))
     (unless index (user-error "No headings in this buffer"))
     (let* ((choices (mapcar #'car (cl-remove-if-not #'consp index)))
            (choice (if (and name (not (string-empty-p name)))
@@ -826,7 +937,7 @@ When ALL is non-nil replace every occurrence, otherwise the nearest."
                                        choices)
                            (user-error "No heading \"%s\"" name))
                      (completing-read "Heading: " choices nil t))))
-      (imenu choice))))
+      (imenu (assoc choice index)))))
 
 (defun audio-cpp-cmd-next-match (direction)
   "Go to the next or previous match, according to DIRECTION."
@@ -1036,7 +1147,7 @@ With CHECKBOX, add an unchecked box."
 
 (defun audio-cpp--wake-regexp ()
   "Return the regexp matching `audio-cpp-wake-words'."
-  (concat "\\_<" (regexp-opt audio-cpp-wake-words 'words) "[,.!?]*\\_>"))
+  (concat (regexp-opt audio-cpp-wake-words 'words) "[,.!?]*"))
 
 (defun audio-cpp--strip-wake (text)
   "Return TEXT without a leading wake word, or nil."
@@ -1133,23 +1244,47 @@ KIND is `text' or `command'."
         (when pending
           (audio-cpp-structure-do pending))))))
 
+(defun audio-cpp--set-last-dictation (range)
+  "Remember dictated RANGE, releasing the markers of its predecessor."
+  (unless (eq range audio-cpp--last-dictation)
+    (when (consp audio-cpp--last-dictation)
+      (dolist (marker (list (car audio-cpp--last-dictation)
+                           (cdr audio-cpp--last-dictation)))
+        (when (markerp marker) (set-marker marker nil))))
+    (setq audio-cpp--last-dictation range)))
+
 (defun audio-cpp-insert-dictation (text)
   "Insert TEXT as dictation at point.
 Apply corrections, run commands introduced by wake words, and handle
 spoken headings and list items.  Return the end position."
-  (let ((inserted nil))
+  (let ((range nil))
     (setq text (audio-cpp-apply-corrections text))
     (dolist (piece (audio-cpp--split-wake text))
       (if (eq (car piece) 'command)
-          (audio-cpp-run-command-text (cdr piece))
-        (let ((piece-start (point)))
-          (when (not (string-empty-p (cdr piece)))
-            (audio-cpp--insert-structured (cdr piece))
-            (unless inserted (setq inserted piece-start))))))
-    (when (and inserted (< inserted (point)))
-      (setq audio-cpp--last-dictation
-            (cons (copy-marker inserted) (copy-marker (point))))
-    (point))))
+          (progn
+            (audio-cpp-run-command-text (cdr piece))
+            ;; A command may move point or switch buffers.  Subsequent text
+            ;; must never extend a range across pre-existing buffer contents.
+            (setq range nil))
+        (let* ((buffer (current-buffer))
+               (after-change-functions
+                (cons
+                 (lambda (beg end old-length)
+                   (when (and (eq (current-buffer) buffer)
+                              (zerop old-length) (< beg end))
+                     (if (and range
+                              (eq (marker-buffer (car range)) buffer)
+                              (<= beg (marker-position (cdr range)))
+                              (>= end (marker-position (car range))))
+                         (progn
+                           (set-marker (car range) (min beg (car range)))
+                           (set-marker (cdr range) (max end (cdr range))))
+                       (setq range (cons (copy-marker beg t) (copy-marker end))))
+                     (audio-cpp--set-last-dictation range)))
+                 after-change-functions)))
+          (unless (string-empty-p (cdr piece))
+            (audio-cpp--insert-structured (cdr piece))))))
+    (point)))
 
 ;;;; Commands
 
@@ -1343,7 +1478,7 @@ when no command matched."
       (when (and beg end (> end beg))
         (kill-region beg end)
         (audio-cpp--tidy-gap beg)
-        (setq audio-cpp--last-dictation nil)))))
+        (audio-cpp--set-last-dictation nil)))))
 
 (defun audio-cpp-cmd-new-paragraph ()
   "Insert a paragraph break."
@@ -1367,7 +1502,7 @@ when no command matched."
   "Switch to buffer NAME, or prompt for one."
   (cond
    ((and name (not (string-empty-p name))) (switch-to-buffer name))
-   ((fboundp 'consult-buffer) (funcall 'consult-buffer))
+   ((fboundp 'consult-buffer) (funcall #'consult-buffer))
    (t (switch-to-buffer
        (completing-read "Buffer: " (mapcar #'buffer-name (buffer-list))
                         nil t)))))
@@ -1389,15 +1524,22 @@ when no command matched."
       (call-interactively command))))
 
 (defun audio-cpp-cmd-join (count comma)
-  "Join the last COUNT sentences, with COMMA when non-nil."
+  "Join the last COUNT sentences, with COMMA when non-nil.
+Nil COUNT joins two sentences.  Joining N sentences removes N-1 boundaries."
   (undo-boundary)
-  (let ((n (audio-cpp--count count)))
+  (let ((n (if count (audio-cpp--count count) 2))
+        (sentence-end-double-space nil))
+    (unless (> n 0) (user-error "Sentence count must be positive"))
     (save-excursion
-      (dotimes (_ n)
-        (let ((end (point)))
-          (backward-sentence)
-          (when (re-search-forward "[.!?][\"']?[ \t\n]+" end t)
-            (replace-match (if comma ", " " ") t)))))))
+      (skip-chars-backward " \t\n")
+      (let ((end (copy-marker (point))))
+        (unwind-protect
+            (progn
+              (backward-sentence n)
+              (dotimes (_ (1- n))
+                (when (re-search-forward "[.!?]+[\"']?[ \t\n]+" end t)
+                  (replace-match (if comma ", " " ") t))))
+          (set-marker end nil))))))
 
 (defun audio-cpp-cmd-schedule (when)
   "Schedule the Org entry at point for WHEN."
@@ -1410,7 +1552,7 @@ when no command matched."
                                        ("tomorrow" "+1d")
                                        ("next week" "+1w")
                                        ("next month" "+1m")
-                                       (_ (substring when 0 3)))))))
+                                       (_ when))))))
     (if (derived-mode-p 'org-agenda-mode)
         (org-agenda-schedule nil date)
       (org-schedule nil date))))

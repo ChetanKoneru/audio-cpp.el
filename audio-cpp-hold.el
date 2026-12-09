@@ -113,7 +113,7 @@ Each is (KEY . MODE), where MODE is `dictate' or `command'."
   "Return a key description of the current key event, or nil."
   (when (or (characterp last-command-event)
             (symbolp last-command-event))
-    (ignore-errors (key-description (vector last-command-event)))))
+    (key-description (vector last-command-event))))
 
 (defun audio-cpp--key-mode (keys)
   "Return the mode for the current key in KEYS."
@@ -150,12 +150,13 @@ Each is (KEY . MODE), where MODE is `dictate' or `command'."
       (progn
         (require 'audio-cpp)
         (audio-cpp--bind-keys))
-    (audio-cpp--hold-end)
-    (setq audio-cpp--typed-run nil)
-    (pcase-dolist (`(,key . ,command) audio-cpp--bound-keys)
-      (when (eq (lookup-key audio-cpp-mode-map (kbd key)) command)
-        (define-key audio-cpp-mode-map (kbd key) nil)))
-    (setq audio-cpp--bound-keys nil)))
+    (unwind-protect
+        (audio-cpp--hold-release)
+      (audio-cpp--clear-typed-run)
+      (pcase-dolist (`(,key . ,command) audio-cpp--bound-keys)
+        (when (eq (lookup-key audio-cpp-mode-map (kbd key)) command)
+          (define-key audio-cpp-mode-map (kbd key) nil)))
+      (setq audio-cpp--bound-keys nil))))
 
 (defun audio-cpp--hold-now ()
   "Return the current time in seconds."
@@ -185,7 +186,14 @@ Each is (KEY . MODE), where MODE is `dictate' or `command'."
   (when audio-cpp--press
     (when (audio-cpp--press-timer audio-cpp--press)
       (cancel-timer (audio-cpp--press-timer audio-cpp--press)))
-    (setq audio-cpp--press nil)))
+    (setq audio-cpp--press nil))
+  (audio-cpp--clear-typed-run))
+
+(defun audio-cpp--clear-typed-run ()
+  "Release the marker tracking a typing push-to-talk run."
+  (when (markerp (car-safe audio-cpp--typed-run))
+    (set-marker (car audio-cpp--typed-run) nil))
+  (setq audio-cpp--typed-run nil))
 
 (defun audio-cpp--hold-arm (seconds function)
   "Call FUNCTION in SECONDS unless the press is followed up before."
@@ -301,7 +309,7 @@ With PUSH-TO-TALK, a hold stops recording on release."
 (defun audio-cpp--typing-fallback (keys)
   "Return what KEYS run without `audio-cpp-mode'."
   (let ((audio-cpp-mode nil))
-    (key-binding keys t)))
+    (key-binding (if (stringp keys) (kbd keys) keys) t)))
 
 (defun audio-cpp--typing-run (command)
   "Run COMMAND for the key pressed; flush provisional text first."
@@ -319,6 +327,7 @@ With PUSH-TO-TALK, a hold stops recording on release."
                  (eq (marker-buffer (nth 0 run)) (current-buffer))
                  (eql (nth 1 run) before)
                  (< (- now (nth 2 run)) audio-cpp-hold-initial-window))
+      (audio-cpp--clear-typed-run)
       (setq run (list (copy-marker before) nil nil)))
     (setf (nth 1 run) (point)
           (nth 2 run) now)
@@ -335,7 +344,7 @@ With PUSH-TO-TALK, a hold stops recording on release."
                 (concat "\\`" (regexp-quote (string last-command-event)) "+\\'")
                 (buffer-substring-no-properties (nth 0 run) (point))))
       (delete-region (nth 0 run) (point)))
-    (setq audio-cpp--typed-run nil)
+    (audio-cpp--clear-typed-run)
     (audio-cpp--push-to-talk-held mode)))
 
 (defun audio-cpp--push-to-talk-typing (mode keys)
